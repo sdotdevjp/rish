@@ -9,6 +9,7 @@ package cpu
 
 import (
 	"fmt"
+	"math/bits"
 
 	"github.com/sdotdevjp/rish/internal/memory"
 )
@@ -213,6 +214,32 @@ func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
 			v = a & uint64(imm)
 		}
 		c.SetReg(rd, v)
+	case 0x1b: // OP-IMM-32 (RV64 W-forms with immediate)
+		a := c.Reg(rs1)
+		imm := immI(insn)
+		shamt := (insn >> 20) & 0x1f
+		var v uint64
+		switch funct3 {
+		case 0: // ADDIW
+			v = uint64(int64(int32(a) + int32(imm)))
+		case 1: // SLLIW
+			if funct7 != 0 {
+				return Continue, illegal(c.PC, insn)
+			}
+			v = uint64(int64(int32(a << shamt)))
+		case 5:
+			switch funct7 {
+			case 0: // SRLIW
+				v = uint64(int64(int32(uint32(a) >> shamt)))
+			case 0x20: // SRAIW
+				v = uint64(int64(int32(a) >> shamt))
+			default:
+				return Continue, illegal(c.PC, insn)
+			}
+		default:
+			return Continue, illegal(c.PC, insn)
+		}
+		c.SetReg(rd, v)
 	case 0x33: // OP (register-register, 64-bit)
 		a, b := c.Reg(rs1), c.Reg(rs2)
 		var v uint64
@@ -241,6 +268,28 @@ func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
 			v = a | b
 		case funct3 == 7 && funct7 == 0x00: // AND
 			v = a & b
+		case funct7 == 0x01: // RV64M
+			v = mulDiv(funct3, a, b)
+		default:
+			return Continue, illegal(c.PC, insn)
+		}
+		c.SetReg(rd, v)
+	case 0x3b: // OP-32 (register-register W-forms and RV64M W-forms)
+		a, b := c.Reg(rs1), c.Reg(rs2)
+		var v uint64
+		switch {
+		case funct3 == 0 && funct7 == 0x00: // ADDW
+			v = uint64(int64(int32(a) + int32(b)))
+		case funct3 == 0 && funct7 == 0x20: // SUBW
+			v = uint64(int64(int32(a) - int32(b)))
+		case funct3 == 1 && funct7 == 0x00: // SLLW
+			v = uint64(int64(int32(a << (b & 0x1f))))
+		case funct3 == 5 && funct7 == 0x00: // SRLW
+			v = uint64(int64(int32(uint32(a) >> (b & 0x1f))))
+		case funct3 == 5 && funct7 == 0x20: // SRAW
+			v = uint64(int64(int32(a) >> (b & 0x1f)))
+		case funct7 == 0x01 && (funct3 == 0 || funct3 >= 4): // RV64M W-forms
+			v = mulDivW(funct3, a, b)
 		default:
 			return Continue, illegal(c.PC, insn)
 		}
@@ -261,6 +310,105 @@ func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
 
 	c.PC = nextPC
 	return result, nil
+}
+
+// mulDiv executes the RV64M instructions selected by funct3.
+// Division by zero and signed overflow follow the RISC-V spec: the
+// quotient is all ones (DIV/DIVU) or the dividend (overflow), and the
+// remainder is the dividend.
+func mulDiv(funct3 uint32, a, b uint64) uint64 {
+	switch funct3 {
+	case 0: // MUL
+		return a * b
+	case 1: // MULH (signed x signed)
+		hi, _ := bits.Mul64(a, b)
+		if int64(a) < 0 {
+			hi -= b
+		}
+		if int64(b) < 0 {
+			hi -= a
+		}
+		return hi
+	case 2: // MULHSU (signed x unsigned)
+		hi, _ := bits.Mul64(a, b)
+		if int64(a) < 0 {
+			hi -= b
+		}
+		return hi
+	case 3: // MULHU
+		hi, _ := bits.Mul64(a, b)
+		return hi
+	case 4: // DIV
+		if b == 0 {
+			return ^uint64(0)
+		}
+		if a == 1<<63 && int64(b) == -1 {
+			return a
+		}
+		return uint64(int64(a) / int64(b))
+	case 5: // DIVU
+		if b == 0 {
+			return ^uint64(0)
+		}
+		return a / b
+	case 6: // REM
+		if b == 0 {
+			return a
+		}
+		if a == 1<<63 && int64(b) == -1 {
+			return 0
+		}
+		return uint64(int64(a) % int64(b))
+	case 7: // REMU
+		if b == 0 {
+			return a
+		}
+		return a % b
+	}
+	return 0
+}
+
+// mulDivW is mulDiv for the 32-bit W-forms: operands are taken from the
+// low 32 bits and the result is sign-extended from 32 bits.
+func mulDivW(funct3 uint32, a, b uint64) uint64 {
+	sa, sb := int32(a), int32(b)
+	ua, ub := uint32(a), uint32(b)
+	var r int32
+	switch funct3 {
+	case 0: // MULW
+		r = sa * sb
+	case 4: // DIVW
+		if sb == 0 {
+			r = -1
+		} else if sa == -1<<31 && sb == -1 {
+			r = sa
+		} else {
+			r = sa / sb
+		}
+	case 5: // DIVUW
+		if ub == 0 {
+			r = -1
+		} else {
+			r = int32(ua / ub)
+		}
+	case 6: // REMW
+		if sb == 0 {
+			r = sa
+		} else if sa == -1<<31 && sb == -1 {
+			r = 0
+		} else {
+			r = sa % sb
+		}
+	case 7: // REMUW
+		if ub == 0 {
+			r = sa
+		} else {
+			r = int32(ua % ub)
+		}
+	default:
+		r = 0
+	}
+	return uint64(int64(r))
 }
 
 func signExtend(v uint32, bits uint) int64 {
