@@ -29,14 +29,20 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "rish: cannot read %s: %v\n", path, err)
 			return 1
 		}
-		entry, err := elf.Load(m.Mem, bytes)
+		info, err := elf.Load(m.Mem, bytes)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rish: %s: %v\n", path, err)
 			return 1
 		}
-		m.CPU.PC = entry
-		// A conventional stack: top of memory, 16-byte aligned.
-		m.CPU.SetReg(2, memSize&^0xf)
+		m.CPU.PC = info.Entry
+		m.SetBrk(info.Brk)
+		// The Linux initial stack: argc, argv, envp, auxv.
+		sp, err := m.SetupStack(os.Args[1:], info.Phdr, info.Phnum)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rish: %v\n", err)
+			return 1
+		}
+		m.CPU.SetReg(2, sp)
 	} else {
 		if err := machine.LoadHello(m); err != nil {
 			fmt.Fprintf(os.Stderr, "rish: %v\n", err)

@@ -13,15 +13,22 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 1. What works:
+Day 2. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
-  LUI / AUIPC / `ecall` / `ebreak`
+  LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
+  OP-32), the RV64M multiply/divide extension, and RVC compressed
+  instructions
 - Flat guest memory with checked load/store at every width
 - ELF64 loader for little-endian RISC-V (static binaries; `PT_INTERP` is
   reported, not yet followed)
-- Linux syscall layer (RISC-V ABI): `write`, `read` (EOF only), `exit`,
-  `exit_group`, `brk`; anything else returns `-ENOSYS`
+- A Linux initial stack (argc / argv / envp / auxv with AT_PHDR,
+  AT_PAGESZ, AT_RANDOM, …) and the program break set from the image
+- Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`
+  (EOF only), `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
+  `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`
+  (anonymous, bump-allocated), `munmap`, `mprotect`; anything else
+  returns `-ENOSYS`
 - A built-in guest program that prints `Hello, world!` through a raw
   `write` ecall, with no libc involved
 
@@ -31,16 +38,20 @@ Hello, world!
 $ go test ./...
 ```
 
-With a static RISC-V ELF as an argument, `rish` loads and runs it instead:
+With a static RISC-V ELF as an argument, `rish` loads and runs it
+instead. A statically linked musl hello world (built with a riscv64 musl
+cross toolchain) runs end to end, including `printf` formatting and
+`malloc`:
 
 ```console
-$ go run ./cmd/rish path/to/program
+$ go run ./cmd/rish hello-musl
+Hello, musl!
 ```
 
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
-2. Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)
+2. ~~Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)~~
 3. Dynamic linking (`PT_INTERP`)
 4. A filesystem, then BusyBox: `cat` → `wc` → `gzip` → `ls`
 5. BusyBox shell on musl, then an Alpine rootfs

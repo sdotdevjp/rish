@@ -37,12 +37,18 @@ func syntheticELF() []byte {
 
 func TestLoadsASyntheticRISCVELF(t *testing.T) {
 	mem := memory.New(0x10000)
-	entry, err := Load(mem, syntheticELF())
+	info, err := Load(mem, syntheticELF())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entry != 0x1000 {
-		t.Errorf("entry = %#x, want 0x1000", entry)
+	if info.Entry != 0x1000 {
+		t.Errorf("entry = %#x, want 0x1000", info.Entry)
+	}
+	if info.Brk != 0x2000 {
+		t.Errorf("brk = %#x, want 0x2000 (page-rounded end of image)", info.Brk)
+	}
+	if info.Phdr != 0 {
+		t.Errorf("phdr = %#x, want 0 (headers are outside the segment)", info.Phdr)
 	}
 	v, err := mem.ReadUint32(0x1000)
 	if err != nil {
