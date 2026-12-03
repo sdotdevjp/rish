@@ -128,6 +128,57 @@ func TestMulDiv(t *testing.T) {
 	}
 }
 
+func TestCompressedInstructions(t *testing.T) {
+	mem := memory.New(4096)
+	put16 := func(addr uint64, w uint16) {
+		if err := mem.WriteBytes(addr, []byte{byte(w), byte(w >> 8)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put16(0, 0x0020)                                                         // c.addi4spn x8, sp, 8
+	put16(2, 0x451d)                                                         // c.li a0, 7
+	put16(4, 0xc02a)                                                         // c.swsp a0, 0(sp)
+	put16(6, 0x4582)                                                         // c.lwsp a1, 0(sp)
+	put16(8, 0xa019)                                                         // c.j +6 -> 14
+	put16(10, 0x4635)                                                        // c.li a1, 99 (skipped)
+	put16(12, 0x0001)                                                        // c.nop (skipped)
+	if err := mem.WriteUint32(14, EncodeI(0x13, 12, 0, 11, 1)); err != nil { // addi a2, a1, 1 at a 2-mod-4 address
+		t.Fatal(err)
+	}
+	put16(18, 0x9002) // c.ebreak
+
+	c := New(0)
+	c.SetReg(2, 1024) // sp
+	for {
+		kind, err := c.Step(mem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == Ebreak {
+			break
+		}
+	}
+	if got := c.Reg(8); got != 1032 {
+		t.Errorf("x8 = %d, want 1032 (sp+8)", got)
+	}
+	if got := c.Reg(10); got != 7 {
+		t.Errorf("a0 = %d, want 7", got)
+	}
+	if got := c.Reg(11); got != 7 {
+		t.Errorf("a1 = %d, want 7 (c.j should have skipped the c.li 99)", got)
+	}
+	if got := c.Reg(12); got != 8 {
+		t.Errorf("a2 = %d, want 8", got)
+	}
+	stored, err := mem.ReadUint32(1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored != 7 {
+		t.Errorf("mem[sp] = %d, want 7", stored)
+	}
+}
+
 func TestEcallIsReportedToTheOuterLoop(t *testing.T) {
 	mem := memory.New(1024)
 	if err := mem.WriteUint32(0, EncodeEcall()); err != nil {

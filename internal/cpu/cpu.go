@@ -1,10 +1,11 @@
-// Package cpu implements the RV64I base integer instruction set,
+// Package cpu implements the RV64I base integer instruction set, the
+// RV64M multiply/divide extension, and RVC compressed instructions,
 // executed one instruction at a time.
 //
 // Reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged
-// ISA, chapters "RV32I Base Integer Instruction Set" and "RV64I Base
-// Integer Instruction Set" (the RV64I widening rules). Compressed (RVC)
-// decoding is a later milestone; every instruction here is 4 bytes.
+// ISA (RV32I/RV64I including the widening rules, RV64M, and the C
+// extension's compressed instruction formats). Floating-point and
+// atomic (A) extensions are not implemented yet.
 package cpu
 
 import (
@@ -54,8 +55,15 @@ func illegal(pc uint64, insn uint32) error {
 
 // Step fetches, decodes and executes exactly one instruction.
 func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
-	if c.PC%4 != 0 {
+	if c.PC%2 != 0 {
 		return Continue, fmt.Errorf("misaligned pc=%#x", c.PC)
+	}
+	half, err := mem.ReadUint16(c.PC)
+	if err != nil {
+		return Continue, err
+	}
+	if half&0x3 != 0x3 {
+		return c.stepCompressed(half, mem)
 	}
 	insn, err := mem.ReadUint32(c.PC)
 	if err != nil {
@@ -409,6 +417,216 @@ func mulDivW(funct3 uint32, a, b uint64) uint64 {
 		r = 0
 	}
 	return uint64(int64(r))
+}
+
+// stepCompressed decodes and executes one 16-bit RVC instruction.
+// The compressed register fields (rs1'/rs2'/rd') name x8..x15.
+// Floating-point compressed loads/stores (C.FLD/C.FSD and their SP
+// forms) are not implemented yet: there are no FP registers.
+func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) {
+	pc := c.PC
+	nextPC := pc + 2
+	rd := uint((insn >> 7) & 0x1f)
+	rs2 := uint((insn >> 2) & 0x1f)
+	rp1 := uint(8 + ((insn >> 7) & 0x7)) // rs1'/rd' in CL/CA formats
+	rp2 := uint(8 + ((insn >> 2) & 0x7)) // rs2'/rd' in CL/CS formats
+	funct3 := (insn >> 13) & 0x7
+	// 6-bit signed immediate used by CI formats: [5]=insn[12], [4:0]=insn[6:2].
+	imm6 := int64(int8((insn>>7)&0x20|((insn>>2)&0x1f))<<2) >> 2
+
+	illegal := func() (StepKind, error) {
+		return Continue, fmt.Errorf("illegal compressed instruction %#06x at pc=%#x", insn, pc)
+	}
+
+	switch insn & 0x3 {
+	case 0: // Quadrant 0: loads, stores, stack-relative add
+		// uimm for word (scale 4) and doubleword (scale 8) forms.
+		uimmW := uint64(((insn>>10)&0x7)<<3 | ((insn>>6)&0x1)<<2 | ((insn>>5)&0x1)<<6)
+		uimmD := uint64(((insn>>10)&0x7)<<3 | ((insn>>5)&0x3)<<6)
+		switch funct3 {
+		case 0: // C.ADDI4SPN
+			imm := uint64(((insn>>11)&0x3)<<4 | ((insn>>7)&0xf)<<6 | ((insn>>6)&0x1)<<2 | ((insn>>5)&0x1)<<3)
+			if imm == 0 {
+				return illegal()
+			}
+			c.SetReg(rp2, c.Reg(2)+imm)
+		case 2: // C.LW
+			x, err := mem.ReadUint32(c.Reg(rp1) + uimmW)
+			if err != nil {
+				return Continue, err
+			}
+			c.SetReg(rp2, uint64(int64(int32(x))))
+		case 3: // C.LD
+			x, err := mem.ReadUint64(c.Reg(rp1) + uimmD)
+			if err != nil {
+				return Continue, err
+			}
+			c.SetReg(rp2, x)
+		case 6: // C.SW
+			if err := mem.WriteUint32(c.Reg(rp1)+uimmW, uint32(c.Reg(rp2))); err != nil {
+				return Continue, err
+			}
+		case 7: // C.SD
+			if err := mem.WriteUint64(c.Reg(rp1)+uimmD, c.Reg(rp2)); err != nil {
+				return Continue, err
+			}
+		default: // C.FLD / C.FSD / reserved
+			return illegal()
+		}
+	case 1: // Quadrant 1: ALU, jumps, branches
+		switch funct3 {
+		case 0: // C.ADDI (C.NOP when rd=0, imm=0)
+			c.SetReg(rd, c.Reg(rd)+uint64(imm6))
+		case 1: // C.ADDIW (RV64; C.JAL on RV32)
+			if rd == 0 {
+				return illegal()
+			}
+			c.SetReg(rd, uint64(int64(int32(c.Reg(rd))+int32(imm6))))
+		case 2: // C.LI
+			c.SetReg(rd, uint64(imm6))
+		case 3:
+			if rd == 2 { // C.ADDI16SP
+				v := ((insn>>12)&0x1)<<9 |
+					((insn>>3)&0x3)<<7 |
+					((insn>>5)&0x1)<<6 |
+					((insn>>2)&0x1)<<5 |
+					((insn>>6)&0x1)<<4
+				imm := int64(int16(v<<6)) >> 6
+				if imm == 0 {
+					return illegal()
+				}
+				c.SetReg(2, c.Reg(2)+uint64(imm))
+			} else { // C.LUI
+				if rd == 0 || imm6 == 0 {
+					return illegal()
+				}
+				c.SetReg(rd, uint64(imm6<<12))
+			}
+		case 4:
+			switch (insn >> 10) & 0x3 {
+			case 0: // C.SRLI
+				shamt := uint(((insn>>12)&0x1)<<5 | ((insn >> 2) & 0x1f))
+				c.SetReg(rp1, c.Reg(rp1)>>shamt)
+			case 1: // C.SRAI
+				shamt := uint(((insn>>12)&0x1)<<5 | ((insn >> 2) & 0x1f))
+				c.SetReg(rp1, uint64(int64(c.Reg(rp1))>>shamt))
+			case 2: // C.ANDI
+				c.SetReg(rp1, c.Reg(rp1)&uint64(imm6))
+			case 3:
+				a, b := c.Reg(rp1), c.Reg(rp2)
+				switch funct2 := (insn >> 5) & 0x3; {
+				case (insn>>12)&1 == 0 && funct2 == 0: // C.SUB
+					c.SetReg(rp1, a-b)
+				case (insn>>12)&1 == 0 && funct2 == 1: // C.XOR
+					c.SetReg(rp1, a^b)
+				case (insn>>12)&1 == 0 && funct2 == 2: // C.OR
+					c.SetReg(rp1, a|b)
+				case (insn>>12)&1 == 0 && funct2 == 3: // C.AND
+					c.SetReg(rp1, a&b)
+				case (insn>>12)&1 == 1 && funct2 == 0: // C.SUBW
+					c.SetReg(rp1, uint64(int64(int32(a)-int32(b))))
+				case (insn>>12)&1 == 1 && funct2 == 1: // C.ADDW
+					c.SetReg(rp1, uint64(int64(int32(a)+int32(b))))
+				default:
+					return illegal()
+				}
+			}
+		case 5: // C.J
+			off := int64(int16(cjOffset(insn))<<4) >> 4
+			nextPC = pc + uint64(off)
+		case 6, 7: // C.BEQZ / C.BNEZ
+			off := int64(int16(cbOffset(insn))<<7) >> 7
+			eq := c.Reg(rp1) == 0
+			if eq == (funct3 == 6) {
+				nextPC = pc + uint64(off)
+			}
+		}
+	case 2: // Quadrant 2: shifts, stack loads/stores, jumps by register
+		switch funct3 {
+		case 0: // C.SLLI
+			if rd == 0 {
+				return illegal()
+			}
+			shamt := uint(((insn>>12)&0x1)<<5 | ((insn >> 2) & 0x1f))
+			c.SetReg(rd, c.Reg(rd)<<shamt)
+		case 2: // C.LWSP
+			if rd == 0 {
+				return illegal()
+			}
+			imm := uint64(((insn>>12)&0x1)<<5 | ((insn>>4)&0x7)<<2 | ((insn>>2)&0x3)<<6)
+			x, err := mem.ReadUint32(c.Reg(2) + imm)
+			if err != nil {
+				return Continue, err
+			}
+			c.SetReg(rd, uint64(int64(int32(x))))
+		case 3: // C.LDSP
+			if rd == 0 {
+				return illegal()
+			}
+			imm := uint64(((insn>>12)&0x1)<<5 | ((insn>>5)&0x3)<<3 | ((insn>>2)&0x7)<<6)
+			x, err := mem.ReadUint64(c.Reg(2) + imm)
+			if err != nil {
+				return Continue, err
+			}
+			c.SetReg(rd, x)
+		case 4:
+			switch {
+			case (insn>>12)&1 == 0 && rs2 == 0: // C.JR
+				if rd == 0 {
+					return illegal()
+				}
+				nextPC = c.Reg(rd)
+			case (insn>>12)&1 == 0: // C.MV
+				c.SetReg(rd, c.Reg(rs2))
+			case (insn>>12)&1 == 1 && rs2 == 0 && rd == 0: // C.EBREAK
+				c.PC = nextPC
+				return Ebreak, nil
+			case (insn>>12)&1 == 1 && rs2 == 0: // C.JALR
+				target := c.Reg(rd)
+				c.SetReg(1, nextPC)
+				nextPC = target
+			default: // C.ADD
+				c.SetReg(rd, c.Reg(rd)+c.Reg(rs2))
+			}
+		case 6: // C.SWSP
+			imm := uint64(((insn>>9)&0xf)<<2 | ((insn>>7)&0x3)<<6)
+			if err := mem.WriteUint32(c.Reg(2)+imm, uint32(c.Reg(rs2))); err != nil {
+				return Continue, err
+			}
+		case 7: // C.SDSP
+			imm := uint64(((insn>>10)&0x7)<<3 | ((insn>>7)&0x7)<<6)
+			if err := mem.WriteUint64(c.Reg(2)+imm, c.Reg(rs2)); err != nil {
+				return Continue, err
+			}
+		default: // C.FLDSP / C.FSDSP
+			return illegal()
+		}
+	default:
+		return illegal()
+	}
+	c.PC = nextPC
+	return Continue, nil
+}
+
+// cjOffset reassembles the C.J immediate bits (before sign extension).
+func cjOffset(insn uint16) uint16 {
+	return ((insn>>12)&0x1)<<11 |
+		((insn>>11)&0x1)<<4 |
+		((insn>>9)&0x3)<<8 |
+		((insn>>8)&0x1)<<10 |
+		((insn>>7)&0x1)<<6 |
+		((insn>>6)&0x1)<<7 |
+		((insn>>3)&0x7)<<1 |
+		((insn>>2)&0x1)<<5
+}
+
+// cbOffset reassembles the C.BEQZ/C.BNEZ immediate bits.
+func cbOffset(insn uint16) uint16 {
+	return ((insn>>12)&0x1)<<8 |
+		((insn>>10)&0x3)<<3 |
+		((insn>>5)&0x3)<<6 |
+		((insn>>3)&0x3)<<1 |
+		((insn>>2)&0x1)<<5
 }
 
 func signExtend(v uint32, bits uint) int64 {
