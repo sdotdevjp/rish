@@ -95,6 +95,8 @@ const (
 	atPhent  = 4
 	atPhnum  = 5
 	atPagesz = 6
+	atBase   = 7
+	atEntry  = 9
 	atUID    = 11
 	atEUID   = 12
 	atGID    = 13
@@ -102,13 +104,19 @@ const (
 	atHwcap  = 16
 	atSecure = 23
 	atRandom = 25
+	atExecFn = 31
 )
 
 // SetupStack builds the Linux initial stack at the top of guest memory:
 // argc, argv pointers, a null envp, and the auxiliary vector, with the
 // argument strings and the AT_RANDOM bytes above them. It returns the
 // initial stack pointer (16-byte aligned).
-func (m *Machine) SetupStack(argv []string, phdr, phnum uint64) (uint64, error) {
+//
+// phdr, phnum and entry describe the main executable. base is the load
+// bias of the interpreter (AT_BASE); it is only emitted when an
+// interpreter was loaded (base != 0), matching the kernel, which omits
+// AT_BASE for static images.
+func (m *Machine) SetupStack(argv []string, phdr, phnum, base, entry uint64) (uint64, error) {
 	sp := m.Mem.Size()
 	// Argument strings, written top-down.
 	ptrs := make([]uint64, len(argv))
@@ -134,15 +142,26 @@ func (m *Machine) SetupStack(argv []string, phdr, phnum uint64) (uint64, error) 
 		{atPhent, 56},
 		{atPhnum, phnum},
 		{atPagesz, 4096},
+		{atEntry, entry},
+	}
+	if base != 0 {
+		aux = append(aux, [2]uint64{atBase, base})
+	}
+	if len(ptrs) > 0 {
+		// AT_EXECFN points at the argv[0] string, as the kernel sets
+		// it to the filename passed to execve.
+		aux = append(aux, [2]uint64{atExecFn, ptrs[0]})
+	}
+	aux = append(aux, [][2]uint64{
 		{atUID, 1000},
 		{atEUID, 1000},
 		{atGID, 1000},
 		{atEGID, 1000},
-		{atHwcap, 1<<8 | 1<<12 | 1<<2}, // I, M, C
+		{atHwcap, 1<<0 | 1<<8 | 1<<12 | 1<<2}, // A, I, M, C
 		{atSecure, 0},
 		{atRandom, randomAddr},
 		{atNull, 0},
-	}
+	}...)
 	words := 1 + len(argv) + 1 + 1 + 2*len(aux) // argc, argv+NULL, envp NULL, auxv
 	total := (uint64(words*8) + 15) &^ 15       // pad above the vector
 	sp = (sp &^ 0xf) - total

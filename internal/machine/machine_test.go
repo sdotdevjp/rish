@@ -24,7 +24,7 @@ func TestBuiltinHelloWorldPrintsAndExitsZero(t *testing.T) {
 
 func TestSetupStackLayout(t *testing.T) {
 	m := New(0x10000, CodeAddr)
-	sp, err := m.SetupStack([]string{"prog", "x"}, 0x1000, 3)
+	sp, err := m.SetupStack([]string{"prog", "x"}, 0x1000, 3, 0, 0x2000)
 	if err != nil {
 		t.Fatal(err)
 	}

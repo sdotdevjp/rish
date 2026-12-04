@@ -1,9 +1,10 @@
 // Package elf implements a minimal ELF64 loader for little-endian
 // RISC-V executables.
 //
-// It handles ET_EXEC and ET_DYN images with PT_LOAD segments. PT_INTERP
-// (dynamic linking) is recognised and reported, not yet followed:
-// static binaries first, dynamic linking later.
+// It handles ET_EXEC and ET_DYN images with PT_LOAD segments. For a
+// dynamically linked image the PT_INTERP path is reported in the
+// returned Info; loading the interpreter itself, at its own bias, is
+// the caller's job (see LoadAt).
 package elf
 
 import (
@@ -21,18 +22,19 @@ const (
 	ptInterp = 3
 )
 
-// InterpError reports a dynamically linked ELF; the interpreter path is
-// in Path. Dynamic linking is a later milestone.
-type InterpError struct{ Path string }
-
-func (e *InterpError) Error() string {
-	return fmt.Sprintf("dynamically linked ELF (PT_INTERP=%s) is not supported yet", e.Path)
-}
+const (
+	etExec = 2
+	etDyn  = 3
+)
 
 // Info describes a loaded image: what the machine needs to start it
 // the way the Linux kernel would.
 type Info struct {
+	// Entry is the image's entry point, with the load bias applied
+	// for ET_DYN images.
 	Entry uint64
+	// Base is the load bias the image was loaded at (0 for ET_EXEC).
+	Base uint64
 	// Brk is the initial program break: the end of the loaded image,
 	// rounded up to a page boundary.
 	Brk uint64
@@ -40,11 +42,24 @@ type Info struct {
 	// headers are not part of any loaded segment), for AT_PHDR.
 	Phdr  uint64
 	Phnum uint64
+	// Interp is the PT_INTERP interpreter path, or "" for a static
+	// image.
+	Interp string
 }
 
-// Load copies the PT_LOAD segments of the ELF image in bytes into guest
-// memory and returns information about the loaded image.
+// Load copies the PT_LOAD segments of the ELF image in bytes into
+// guest memory at their virtual addresses. It is LoadAt with a zero
+// load bias, suitable for ET_EXEC images.
 func Load(mem *memory.Memory, bytes []byte) (*Info, error) {
+	return LoadAt(mem, bytes, 0)
+}
+
+// LoadAt is Load with an explicit load bias: for an ET_DYN image every
+// virtual address (segments, entry, program headers) is relocated by
+// bias, the way the kernel maps a position-independent executable or
+// a shared object. The bias is ignored for ET_EXEC images, whose
+// addresses are absolute.
+func LoadAt(mem *memory.Memory, bytes []byte, bias uint64) (*Info, error) {
 	if len(bytes) < 64 {
 		return nil, errors.New("file too small for an ELF64 header")
 	}
@@ -62,17 +77,20 @@ func Load(mem *memory.Memory, bytes []byte) (*Info, error) {
 	u64 := func(off int) uint64 { return binary.LittleEndian.Uint64(bytes[off:]) }
 
 	eType := u16(16)
-	if eType != 2 && eType != 3 {
+	if eType != etExec && eType != etDyn {
 		return nil, fmt.Errorf("unsupported e_type=%d", eType)
 	}
 	if m := u16(18); m != EMRISCV {
 		return nil, fmt.Errorf("e_machine=%d, expected EM_RISCV (243)", m)
 	}
-	entry := u64(24)
+	if eType == etExec {
+		bias = 0
+	}
+	entry := u64(24) + bias
 	phoff := u64(32)
 	phentsize := int(u16(54))
 	phnum := int(u16(56))
-	info := &Info{Entry: entry, Phnum: uint64(phnum)}
+	info := &Info{Entry: entry, Base: bias, Phnum: uint64(phnum)}
 
 	for i := 0; i < phnum; i++ {
 		off := int(phoff) + i*phentsize
@@ -81,7 +99,7 @@ func Load(mem *memory.Memory, bytes []byte) (*Info, error) {
 		}
 		pType := u32(off)
 		pOffset := int(u64(off + 8))
-		pVaddr := u64(off + 16)
+		pVaddr := u64(off+16) + bias
 		pFilesz := int(u64(off + 32))
 		pMemsz := u64(off + 40)
 		switch pType {
@@ -119,7 +137,7 @@ func Load(mem *memory.Memory, bytes []byte) (*Info, error) {
 			for len(raw) > 0 && raw[len(raw)-1] == 0 {
 				raw = raw[:len(raw)-1]
 			}
-			return nil, &InterpError{Path: string(raw)}
+			info.Interp = string(raw)
 		}
 	}
 	info.Brk = (info.Brk + 0xfff) &^ 0xfff // page-rounded, like the kernel

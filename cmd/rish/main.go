@@ -1,11 +1,13 @@
 // Command rish runs RV64 Linux programs in a software-emulated
 // RISC-V sandbox. With no argument it runs the built-in hello-world
-// guest; with an argument it loads and runs that static RISC-V ELF.
+// guest; with an argument it loads and runs that RISC-V ELF, following
+// PT_INTERP for dynamically linked programs.
 package main
 
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/sdotdevjp/rish/internal/elf"
 	"github.com/sdotdevjp/rish/internal/machine"
@@ -16,8 +18,32 @@ const (
 	maxSteps = 100_000_000
 )
 
+// Load biases for position-independent images. The main executable
+// goes just above the low page (static executables live at their own
+// addresses around there), and the interpreter goes higher, clear of
+// both the executable and the mmap arena in the upper half of memory.
+const (
+	mainBase   = 0x10000
+	interpBase = 0x200000
+)
+
 func main() {
 	os.Exit(run())
+}
+
+// readInterp resolves a PT_INTERP path to the interpreter's bytes.
+// Until rish has a guest filesystem, the interpreter is looked up on
+// the host: first at the exact path, then next to the program under
+// the path's base name (e.g. ./ld-musl-riscv64.so.1).
+func readInterp(interp, progPath string) ([]byte, error) {
+	if b, err := os.ReadFile(interp); err == nil {
+		return b, nil
+	}
+	alt := filepath.Join(filepath.Dir(progPath), filepath.Base(interp))
+	if b, err := os.ReadFile(alt); err == nil {
+		return b, nil
+	}
+	return nil, fmt.Errorf("cannot find interpreter %s (also tried %s)", interp, alt)
 }
 
 func run() int {
@@ -29,15 +55,35 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "rish: cannot read %s: %v\n", path, err)
 			return 1
 		}
-		info, err := elf.Load(m.Mem, bytes)
+		info, err := elf.LoadAt(m.Mem, bytes, mainBase)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rish: %s: %v\n", path, err)
 			return 1
 		}
-		m.CPU.PC = info.Entry
+		entry := info.Entry
+		var base uint64
+		if info.Interp != "" {
+			// Dynamic linking: load the interpreter at its own bias
+			// and start execution there, like the kernel. The auxv
+			// still describes the main executable; AT_BASE points at
+			// the interpreter.
+			interpBytes, err := readInterp(info.Interp, path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "rish: %s: %v\n", path, err)
+				return 1
+			}
+			interpInfo, err := elf.LoadAt(m.Mem, interpBytes, interpBase)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "rish: %s: %v\n", info.Interp, err)
+				return 1
+			}
+			entry = interpInfo.Entry
+			base = interpInfo.Base
+		}
+		m.CPU.PC = entry
 		m.SetBrk(info.Brk)
 		// The Linux initial stack: argc, argv, envp, auxv.
-		sp, err := m.SetupStack(os.Args[1:], info.Phdr, info.Phnum)
+		sp, err := m.SetupStack(os.Args[1:], info.Phdr, info.Phnum, base, info.Entry)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rish: %v\n", err)
 			return 1

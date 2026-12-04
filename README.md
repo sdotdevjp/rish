@@ -13,15 +13,18 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 2. What works:
+Day 3. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
-  OP-32), the RV64M multiply/divide extension, and RVC compressed
-  instructions
+  OP-32), the RV64M multiply/divide extension, the RV64A atomic
+  extension (LR/SC and the AMO read-modify-write instructions), and RVC
+  compressed instructions
 - Flat guest memory with checked load/store at every width
-- ELF64 loader for little-endian RISC-V (static binaries; `PT_INTERP` is
-  reported, not yet followed)
+- ELF64 loader for little-endian RISC-V, including `PT_INTERP`: the
+  interpreter is loaded at its own bias and started first, with the
+  auxv describing the main executable and `AT_BASE` pointing at the
+  interpreter, as the kernel does
 - A Linux initial stack (argc / argv / envp / auxv with AT_PHDR,
   AT_PAGESZ, AT_RANDOM, …) and the program break set from the image
 - Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`
@@ -48,11 +51,21 @@ $ go run ./cmd/rish hello-musl
 Hello, musl!
 ```
 
+A dynamically linked musl hello world runs too. Until there is a guest
+filesystem, the interpreter named by `PT_INTERP` is looked up on the
+host: at the exact path, or next to the program under its base name
+(e.g. `./ld-musl-riscv64.so.1`).
+
+```console
+$ go run ./cmd/rish hello-dyn
+Hello, musl!
+```
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
 2. ~~Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)~~
-3. Dynamic linking (`PT_INTERP`)
+3. ~~Dynamic linking (`PT_INTERP`)~~
 4. A filesystem, then BusyBox: `cat` → `wc` → `gzip` → `ls`
 5. BusyBox shell on musl, then an Alpine rootfs
 6. RVC (compressed instructions) and RV64M/A/F/D as programs demand them
