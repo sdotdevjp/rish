@@ -1,11 +1,11 @@
 // Package cpu implements the RV64I base integer instruction set, the
-// RV64M multiply/divide extension, and RVC compressed instructions,
-// executed one instruction at a time.
+// RV64M multiply/divide extension, the RV64A atomic extension, and RVC
+// compressed instructions, executed one instruction at a time.
 //
 // Reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged
-// ISA (RV32I/RV64I including the widening rules, RV64M, and the C
-// extension's compressed instruction formats). Floating-point and
-// atomic (A) extensions are not implemented yet.
+// ISA (RV32I/RV64I including the widening rules, RV64M, RV64A, and the
+// C extension's compressed instruction formats). The floating-point
+// extensions are not implemented yet.
 package cpu
 
 import (
@@ -30,6 +30,10 @@ const (
 type CPU struct {
 	Regs [32]uint64 // x0 is hardwired to zero: writes to it are discarded.
 	PC   uint64
+	// LR/SC reservation. There is one hart, so a reservation is just
+	// the address of the last LR that no SC has consumed yet.
+	reservAddr  uint64
+	reservValid bool
 }
 
 func New(pc uint64) *CPU {
@@ -302,6 +306,118 @@ func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
 			return Continue, illegal(c.PC, insn)
 		}
 		c.SetReg(rd, v)
+	case 0x2f: // AMO (RV64A): LR/SC and atomic read-modify-write
+		addr := c.Reg(rs1)
+		funct5 := funct7 >> 2 // aq/rl bits are ordering hints only here
+		if funct3 != 2 && funct3 != 3 {
+			return Continue, illegal(c.PC, insn)
+		}
+		word := funct3 == 2
+		load := func() (uint64, error) {
+			if word {
+				x, err := mem.ReadUint32(addr)
+				return uint64(int64(int32(x))), err
+			}
+			return mem.ReadUint64(addr)
+		}
+		store := func(v uint64) error {
+			if word {
+				return mem.WriteUint32(addr, uint32(v))
+			}
+			return mem.WriteUint64(addr, v)
+		}
+		switch funct5 {
+		case 2: // LR.W / LR.D
+			if rs2 != 0 {
+				return Continue, illegal(c.PC, insn)
+			}
+			v, err := load()
+			if err != nil {
+				return Continue, err
+			}
+			c.reservAddr, c.reservValid = addr, true
+			c.SetReg(rd, v)
+		case 3: // SC.W / SC.D
+			ok := c.reservValid && c.reservAddr == addr
+			c.reservValid = false
+			if !ok {
+				c.SetReg(rd, 1)
+				break
+			}
+			if err := store(c.Reg(rs2)); err != nil {
+				return Continue, err
+			}
+			c.SetReg(rd, 0)
+		case 0, 1, 4, 8, 12, 16, 17, 20, 21: // AMOADD/SWAP/XOR/OR/AND/MIN/MAX/MINU/MAXU
+			old, err := load()
+			if err != nil {
+				return Continue, err
+			}
+			src := c.Reg(rs2)
+			var v uint64
+			if word {
+				a, b := int32(old), int32(src)
+				ua, ub := uint32(old), uint32(src)
+				var r int32
+				switch funct5 {
+				case 0:
+					r = a + b
+				case 1:
+					r = b
+				case 4:
+					r = a ^ b
+				case 8:
+					r = a | b
+				case 12:
+					r = a & b
+				case 16:
+					if a < b {
+						r = a
+					} else {
+						r = b
+					}
+				case 17:
+					if a > b {
+						r = a
+					} else {
+						r = b
+					}
+				case 20:
+					r = int32(min(ua, ub))
+				case 21:
+					r = int32(max(ua, ub))
+				}
+				v = uint64(int64(r))
+			} else {
+				a, b := int64(old), int64(src)
+				switch funct5 {
+				case 0:
+					v = old + src
+				case 1:
+					v = src
+				case 4:
+					v = old ^ src
+				case 8:
+					v = old | src
+				case 12:
+					v = old & src
+				case 16:
+					v = uint64(min(a, b))
+				case 17:
+					v = uint64(max(a, b))
+				case 20:
+					v = min(old, src)
+				case 21:
+					v = max(old, src)
+				}
+			}
+			if err := store(v); err != nil {
+				return Continue, err
+			}
+			c.SetReg(rd, old)
+		default:
+			return Continue, illegal(c.PC, insn)
+		}
 	case 0x0f: // FENCE / FENCE.I: no-ops in a single-hart interpreter
 	case 0x73: // SYSTEM
 		switch insn >> 20 {

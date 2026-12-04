@@ -179,6 +179,60 @@ func TestCompressedInstructions(t *testing.T) {
 	}
 }
 
+func TestAtomicLRSCAndAMO(t *testing.T) {
+	// Memory at 0x100 holds a word-sized counter starting at 5.
+	// AMOADD.W adds 3 and reports the old value; LR.W/SC.W then
+	// increments it once more; a second SC.W without a fresh LR fails.
+	amo := func(funct5, rd, rs1, rs2, funct3 uint32) uint32 {
+		return EncodeR(0x2f, rd, funct3, rs1, rs2, funct5<<2)
+	}
+	prog := []uint32{
+		EncodeU(0x37, 10, 0),           // lui a0, 0 -> base register prep below
+		EncodeI(0x13, 10, 0, 0, 0x100), // addi a0, zero, 0x100 (address)
+		EncodeI(0x13, 11, 0, 0, 3),     // addi a1, zero, 3
+		amo(0, 12, 10, 11, 2),          // amoadd.w a2, a1, (a0)
+		amo(2, 13, 10, 0, 2),           // lr.w a3, (a0)
+		EncodeI(0x13, 13, 0, 13, 1),    // addi a3, a3, 1
+		amo(3, 14, 10, 13, 2),          // sc.w a4, a3, (a0)
+		amo(3, 15, 10, 13, 2),          // sc.w a5, a3, (a0) (no reservation)
+		amo(1, 16, 10, 11, 3),          // amoswap.d a6, a1, (a0)
+	}
+	mem := memory.New(1024)
+	if err := mem.WriteUint32(0x100, 5); err != nil {
+		t.Fatal(err)
+	}
+	c := New(0)
+	for i, w := range prog {
+		if err := mem.WriteUint32(uint64(i*4), w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range prog {
+		if _, err := c.Step(mem); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := c.Reg(12); got != 5 {
+		t.Errorf("amoadd.w old value = %d, want 5", got)
+	}
+	if got := c.Reg(14); got != 0 {
+		t.Errorf("first sc.w result = %d, want 0 (success)", got)
+	}
+	if got := c.Reg(15); got != 1 {
+		t.Errorf("second sc.w result = %d, want 1 (failure)", got)
+	}
+	if got := c.Reg(16); got != 9 {
+		t.Errorf("amoswap.d old value = %d, want 9", got)
+	}
+	v, err := mem.ReadUint64(0x100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != 3 {
+		t.Errorf("final memory = %d, want 3 (swapped in)", v)
+	}
+}
+
 func TestEcallIsReportedToTheOuterLoop(t *testing.T) {
 	mem := memory.New(1024)
 	if err := mem.WriteUint32(0, EncodeEcall()); err != nil {
