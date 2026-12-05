@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 3. What works:
+Day 4. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -27,11 +27,16 @@ Day 3. What works:
   interpreter, as the kernel does
 - A Linux initial stack (argc / argv / envp / auxv with AT_PHDR,
   AT_PAGESZ, AT_RANDOM, …) and the program break set from the image
-- Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`
-  (EOF only), `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
+- Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`,
+  `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`
   (anonymous, bump-allocated), `munmap`, `mprotect`; anything else
   returns `-ENOSYS`
+- A host-backed filesystem: `openat`, `close`, `lseek`, `fstat` and
+  `newfstatat` over real host files, with a guest descriptor table
+  (fd 0 reads from a caller-supplied stdin buffer, fds 1 and 2 are the
+  captured output, fds from 3 up are host files). Guest paths are
+  passed through to the host for now, like the interpreter lookup
 - A built-in guest program that prints `Hello, world!` through a raw
   `write` ecall, with no libc involved
 
@@ -59,6 +64,14 @@ host: at the exact path, or next to the program under its base name
 ```console
 $ go run ./cmd/rish hello-dyn
 Hello, musl!
+```
+
+A musl program that opens and reads a file works too — this `cat`
+prints a host file through `openat` / `readv` / `writev`:
+
+```console
+$ go run ./cmd/rish cat-musl /etc/hostname
+…
 ```
 
 ## Roadmap
