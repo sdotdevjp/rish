@@ -6,6 +6,7 @@ package machine
 
 import (
 	"errors"
+	"os"
 
 	"github.com/sdotdevjp/rish/internal/cpu"
 	"github.com/sdotdevjp/rish/internal/memory"
@@ -13,10 +14,15 @@ import (
 
 const (
 	SysIoctl         = 29
+	SysOpenat        = 56
+	SysClose         = 57
+	SysLseek         = 62
 	SysRead          = 63
 	SysWrite         = 64
 	SysReadv         = 65
 	SysWritev        = 66
+	SysNewfstatat    = 79
+	SysFstat         = 80
 	SysExit          = 93
 	SysExitGroup     = 94
 	SysSetTidAddress = 96
@@ -47,10 +53,13 @@ type Machine struct {
 	CPU      *cpu.CPU
 	Mem      *memory.Memory
 	Output   []byte // everything the guest wrote to fd 1 and 2, in order
+	Stdin    []byte // bytes the guest reads from fd 0; empty means EOF
 	ExitCode *int
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
+	fds      map[uint64]*os.File
+	stdinPos uint64
 }
 
 func New(memSize int, entry uint64) *Machine {
@@ -201,34 +210,6 @@ func (m *Machine) SetupStack(argv []string, phdr, phnum, base, entry uint64) (ui
 	return sp, nil
 }
 
-// writev implements writev: iovcnt iovec entries of {base, len} at iov.
-func (m *Machine) writev(fd, iov, iovcnt uint64) uint64 {
-	if fd != 1 && fd != 2 {
-		return ebadf
-	}
-	var total uint64
-	for i := uint64(0); i < iovcnt; i++ {
-		base, err := m.Mem.ReadUint64(iov + i*16)
-		if err != nil {
-			return efault
-		}
-		length, err := m.Mem.ReadUint64(iov + i*16 + 8)
-		if err != nil {
-			return efault
-		}
-		if length == 0 {
-			continue
-		}
-		buf := make([]byte, length)
-		if err := m.Mem.ReadBytes(base, buf); err != nil {
-			return efault
-		}
-		m.Output = append(m.Output, buf...)
-		total += length
-	}
-	return total
-}
-
 // uname fills a struct utsname (six 65-byte fields) at addr.
 func (m *Machine) uname(addr uint64) uint64 {
 	fields := []string{"Linux", "rish", "6.6.0", "#1", "riscv64", ""}
@@ -273,33 +254,24 @@ func (m *Machine) handleSyscall() {
 	a3 := m.CPU.Reg(13)
 	var ret uint64
 	switch n {
+	case SysOpenat:
+		ret = m.openat(a0, a1, a2, a3)
+	case SysClose:
+		ret = m.closeFd(a0)
+	case SysLseek:
+		ret = m.lseek(a0, a1, a2)
 	case SysWrite:
-		if a0 != 1 && a0 != 2 {
-			ret = ebadf
-			break
-		}
-		buf := make([]byte, a2)
-		if err := m.Mem.ReadBytes(a1, buf); err != nil {
-			ret = efault
-		} else {
-			m.Output = append(m.Output, buf...)
-			ret = a2
-		}
+		ret = m.writeFd(a0, a1, a2)
 	case SysRead:
-		// No stdin yet: fd 0 reads see EOF, everything else is EBADF.
-		if a0 == 0 {
-			ret = 0
-		} else {
-			ret = ebadf
-		}
+		ret = m.readFd(a0, a1, a2)
 	case SysWritev:
-		ret = m.writev(a0, a1, a2)
+		ret = m.writevFd(a0, a1, a2)
 	case SysReadv:
-		if a0 == 0 {
-			ret = 0 // stdin is at EOF
-		} else {
-			ret = ebadf
-		}
+		ret = m.readvFd(a0, a1, a2)
+	case SysNewfstatat:
+		ret = m.newfstatat(a0, a1, a2, a3)
+	case SysFstat:
+		ret = m.fstat(a0, a1)
 	case SysIoctl:
 		// No terminal exists yet; musl probes stdout with TIOCGWINSZ
 		// and treats ENOTTY as "not a tty", which is all it needs.

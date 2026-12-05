@@ -1,0 +1,420 @@
+package machine
+
+import (
+	"encoding/binary"
+	"errors"
+	"io"
+	"os"
+	"syscall"
+	"time"
+)
+
+// The guest filesystem is, for now, the host filesystem: guest paths
+// are passed through to the host, the same interim arrangement the
+// PT_INTERP lookup uses. A guest root directory can be layered on
+// later by rewriting paths in openat/newfstatat.
+//
+// File descriptors 0, 1 and 2 are the standard streams: 0 reads from
+// Machine.Stdin (empty means EOF), 1 and 2 append to Machine.Output.
+// Descriptors from 3 up are real host files held in Machine.fds.
+//
+// Syscall numbers and constants follow the asm-generic ABI used by
+// RISC-V Linux: openat=56, close=57, lseek=62, newfstatat=79,
+// fstat=80, AT_FDCWD=-100, struct stat is the 128-byte asm-generic
+// layout.
+
+const (
+	enoent  = ^uint64(1)  // -2
+	eio     = ^uint64(4)  // -5
+	eacces  = ^uint64(12) // -13
+	enotdir = ^uint64(19) // -20
+	eisdir  = ^uint64(20) // -21
+	espipe  = ^uint64(28) // -29
+)
+
+const atFDCWD = ^uint64(99) // -100
+
+// open flags (asm-generic fcntl.h).
+const (
+	oCreat     = 0x40
+	oExcl      = 0x80
+	oTrunc     = 0x200
+	oAppend    = 0x400
+	oDirectory = 0x10000
+	oNoFollow  = 0x20000
+)
+
+// errnoRet converts a host error to the negative-errno value a guest
+// sees in a0. Host errnos mostly match the asm-generic numbering.
+func errnoRet(err error) uint64 {
+	var errno syscall.Errno
+	if errors.As(err, &errno) && errno != 0 {
+		return ^uint64(uint64(errno) - 1)
+	}
+	return eio
+}
+
+// readGuestString reads a NUL-terminated string from guest memory.
+func (m *Machine) readGuestString(addr uint64) (string, error) {
+	var buf []byte
+	for i := uint64(0); i < 4096; i++ {
+		b, err := m.Mem.ReadUint8(addr + i)
+		if err != nil {
+			return "", err
+		}
+		if b == 0 {
+			return string(buf), nil
+		}
+		buf = append(buf, b)
+	}
+	return "", errors.New("guest string too long")
+}
+
+func (m *Machine) fdsInit() {
+	if m.fds == nil {
+		m.fds = make(map[uint64]*os.File)
+	}
+}
+
+// openat opens a host file for the guest and returns its descriptor.
+func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
+	path, err := m.readGuestString(pathAddr)
+	if err != nil {
+		return efault
+	}
+	if dirfd != atFDCWD && (len(path) == 0 || path[0] != '/') {
+		// Relative opens against a directory descriptor are not
+		// supported yet.
+		return ebadf
+	}
+	var osFlags int
+	switch flags & 0x3 {
+	case 0:
+		osFlags = os.O_RDONLY
+	case 1:
+		osFlags = os.O_WRONLY
+	case 2:
+		osFlags = os.O_RDWR
+	default:
+		return einval
+	}
+	if flags&oCreat != 0 {
+		osFlags |= os.O_CREATE
+	}
+	if flags&oExcl != 0 {
+		osFlags |= os.O_EXCL
+	}
+	if flags&oTrunc != 0 {
+		osFlags |= os.O_TRUNC
+	}
+	if flags&oAppend != 0 {
+		osFlags |= os.O_APPEND
+	}
+	if flags&oDirectory != 0 {
+		osFlags |= syscall.O_DIRECTORY
+	}
+	if flags&oNoFollow != 0 {
+		osFlags |= syscall.O_NOFOLLOW
+	}
+	f, err := os.OpenFile(path, osFlags, os.FileMode(mode&0o7777))
+	if err != nil {
+		return errnoRet(err)
+	}
+	m.fdsInit()
+	fd := uint64(3)
+	for m.fds[fd] != nil {
+		fd++
+	}
+	m.fds[fd] = f
+	return fd
+}
+
+func (m *Machine) closeFd(fd uint64) uint64 {
+	if fd <= 2 {
+		return 0 // the standard streams stay open
+	}
+	f := m.fds[fd]
+	if f == nil {
+		return ebadf
+	}
+	delete(m.fds, fd)
+	if err := f.Close(); err != nil {
+		return errnoRet(err)
+	}
+	return 0
+}
+
+func (m *Machine) lseek(fd, offset, whence uint64) uint64 {
+	f := m.fds[fd]
+	if f == nil {
+		if fd <= 2 {
+			return espipe
+		}
+		return ebadf
+	}
+	pos, err := f.Seek(int64(offset), int(whence))
+	if err != nil {
+		return errnoRet(err)
+	}
+	return uint64(pos)
+}
+
+// readFd reads up to count bytes from fd into guest memory at buf.
+// Short reads are returned as-is, as the kernel allows.
+func (m *Machine) readFd(fd, buf, count uint64) uint64 {
+	if fd == 1 || fd == 2 {
+		return ebadf
+	}
+	if fd == 0 {
+		n := uint64(len(m.Stdin)) - m.stdinPos
+		if count < n {
+			n = count
+		}
+		if n == 0 {
+			return 0
+		}
+		if err := m.Mem.WriteBytes(buf, m.Stdin[m.stdinPos:m.stdinPos+n]); err != nil {
+			return efault
+		}
+		m.stdinPos += n
+		return n
+	}
+	f := m.fds[fd]
+	if f == nil {
+		return ebadf
+	}
+	chunk := count
+	if chunk > 1<<20 {
+		chunk = 1 << 20
+	}
+	tmp := make([]byte, chunk)
+	n, err := f.Read(tmp)
+	if n > 0 {
+		if werr := m.Mem.WriteBytes(buf, tmp[:n]); werr != nil {
+			return efault
+		}
+		return uint64(n)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errnoRet(err)
+	}
+	return 0
+}
+
+// writeFd writes count bytes from guest memory at buf to fd.
+func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
+	if fd == 0 {
+		return ebadf
+	}
+	var total uint64
+	for total < count {
+		chunk := count - total
+		if chunk > 1<<16 {
+			chunk = 1 << 16
+		}
+		tmp := make([]byte, chunk)
+		if err := m.Mem.ReadBytes(buf+total, tmp); err != nil {
+			return efault
+		}
+		if fd == 1 || fd == 2 {
+			m.Output = append(m.Output, tmp...)
+		} else if f := m.fds[fd]; f != nil {
+			n, err := f.Write(tmp)
+			total += uint64(n)
+			if err != nil {
+				return errnoRet(err)
+			}
+			continue
+		} else {
+			return ebadf
+		}
+		total += chunk
+	}
+	return total
+}
+
+// readvFd scatters a read across the guest iovecs at iov.
+func (m *Machine) readvFd(fd, iov, iovcnt uint64) uint64 {
+	if fd == 1 || fd == 2 {
+		return ebadf
+	}
+	var total uint64
+	for i := uint64(0); i < iovcnt; i++ {
+		base, err := m.Mem.ReadUint64(iov + i*16)
+		if err != nil {
+			return efault
+		}
+		length, err := m.Mem.ReadUint64(iov + i*16 + 8)
+		if err != nil {
+			return efault
+		}
+		for length > 0 {
+			n := m.readFd(fd, base, length)
+			if int64(n) < 0 {
+				if total > 0 {
+					return total
+				}
+				return n
+			}
+			if n == 0 {
+				return total // EOF
+			}
+			base += n
+			length -= n
+			total += n
+		}
+	}
+	return total
+}
+
+// writevFd gathers a write from the guest iovecs at iov. It replaces
+// the stdout-only writev the machine started with.
+func (m *Machine) writevFd(fd, iov, iovcnt uint64) uint64 {
+	if fd != 1 && fd != 2 && m.fds[fd] == nil {
+		return ebadf
+	}
+	var total uint64
+	for i := uint64(0); i < iovcnt; i++ {
+		base, err := m.Mem.ReadUint64(iov + i*16)
+		if err != nil {
+			return efault
+		}
+		length, err := m.Mem.ReadUint64(iov + i*16 + 8)
+		if err != nil {
+			return efault
+		}
+		if length == 0 {
+			continue
+		}
+		n := m.writeFd(fd, base, length)
+		if int64(n) < 0 {
+			if total > 0 {
+				return total
+			}
+			return n
+		}
+		total += n
+		if n < length {
+			break // short write
+		}
+	}
+	return total
+}
+
+// guestMode converts an os.FileInfo mode to a Linux st_mode value.
+func guestMode(info os.FileInfo) uint32 {
+	mode := info.Mode()
+	var out uint32
+	switch {
+	case mode.IsDir():
+		out = 0o040000 // S_IFDIR
+	case mode&os.ModeSymlink != 0:
+		out = 0o120000 // S_IFLNK
+	case mode&os.ModeCharDevice != 0:
+		out = 0o020000 // S_IFCHR
+	case mode&os.ModeDevice != 0:
+		out = 0o060000 // S_IFBLK
+	case mode&os.ModeNamedPipe != 0:
+		out = 0o010000 // S_IFIFO
+	case mode&os.ModeSocket != 0:
+		out = 0o140000 // S_IFSOCK
+	default:
+		out = 0o100000 // S_IFREG
+	}
+	out |= uint32(mode.Perm())
+	if mode&os.ModeSetuid != 0 {
+		out |= 0o4000
+	}
+	if mode&os.ModeSetgid != 0 {
+		out |= 0o2000
+	}
+	if mode&os.ModeSticky != 0 {
+		out |= 0o1000
+	}
+	return out
+}
+
+// writeStat fills the 128-byte asm-generic struct stat at addr.
+func (m *Machine) writeStat(addr uint64, info os.FileInfo) uint64 {
+	buf := make([]byte, 128)
+	put64 := func(off int, v uint64) { binary.LittleEndian.PutUint64(buf[off:], v) }
+	put32 := func(off int, v uint32) { binary.LittleEndian.PutUint32(buf[off:], v) }
+	size := info.Size()
+	mtime := info.ModTime()
+	put64(8, 1) // st_ino: a single guest filesystem for now
+	put32(16, guestMode(info))
+	put32(20, 1) // st_nlink
+	put32(24, 1000)
+	put32(28, 1000)
+	put64(48, uint64(size)) // st_size
+	put32(56, 4096)         // st_blksize
+	if info.IsDir() {
+		put64(64, 0)
+	} else {
+		put64(64, uint64((size+511)/512)) // st_blocks, in 512-byte units
+	}
+	put64(72, uint64(mtime.Unix()))
+	put64(80, uint64(mtime.Nanosecond()))
+	put64(88, uint64(mtime.Unix()))
+	put64(96, uint64(mtime.Nanosecond()))
+	put64(104, uint64(mtime.Unix()))
+	put64(112, uint64(mtime.Nanosecond()))
+	if err := m.Mem.WriteBytes(addr, buf); err != nil {
+		return efault
+	}
+	return 0
+}
+
+// stdInfo fabricates FileInfo-shaped stat data for a standard stream:
+// a character device with no size, which is what a pipe or terminal
+// looks like to fstat.
+type stdInfo struct{ name string }
+
+func (s stdInfo) Name() string       { return s.name }
+func (s stdInfo) Size() int64        { return 0 }
+func (s stdInfo) Mode() os.FileMode  { return os.ModeCharDevice | 0o600 }
+func (s stdInfo) ModTime() time.Time { return time.Time{} }
+func (s stdInfo) IsDir() bool        { return false }
+func (s stdInfo) Sys() any           { return nil }
+
+func (m *Machine) fstat(fd, bufAddr uint64) uint64 {
+	if fd <= 2 {
+		names := []string{"stdin", "stdout", "stderr"}
+		return m.writeStat(bufAddr, stdInfo{names[fd]})
+	}
+	f := m.fds[fd]
+	if f == nil {
+		return ebadf
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return errnoRet(err)
+	}
+	return m.writeStat(bufAddr, info)
+}
+
+// newfstatat stats a path (or, with AT_EMPTY_PATH, a descriptor).
+func (m *Machine) newfstatat(dirfd, pathAddr, bufAddr, flags uint64) uint64 {
+	const atSymlinkNoFollow = 0x100
+	const atEmptyPath = 0x1000
+	path, err := m.readGuestString(pathAddr)
+	if err != nil {
+		return efault
+	}
+	if path == "" && flags&atEmptyPath != 0 {
+		return m.fstat(dirfd, bufAddr)
+	}
+	if dirfd != atFDCWD && (len(path) == 0 || path[0] != '/') {
+		return ebadf
+	}
+	var info os.FileInfo
+	if flags&atSymlinkNoFollow != 0 {
+		info, err = os.Lstat(path)
+	} else {
+		info, err = os.Stat(path)
+	}
+	if err != nil {
+		return errnoRet(err)
+	}
+	return m.writeStat(bufAddr, info)
+}
