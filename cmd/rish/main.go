@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -48,6 +49,14 @@ func readInterp(interp, progPath string) ([]byte, error) {
 
 func run() int {
 	m := machine.New(memSize, machine.CodeAddr)
+	// Feed piped or redirected host stdin to the guest's fd 0. A
+	// terminal is left alone so an interactive run never blocks
+	// waiting for input the guest cannot use yet.
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeCharDevice == 0 {
+		if b, err := io.ReadAll(os.Stdin); err == nil {
+			m.Stdin = b
+		}
+	}
 	if len(os.Args) > 1 {
 		path := os.Args[1]
 		bytes, err := os.ReadFile(path)
