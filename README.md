@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 4. What works:
+Day 5. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -73,6 +73,21 @@ prints a host file through `openat` / `readv` / `writev`:
 $ go run ./cmd/rish cat-musl /etc/hostname
 …
 ```
+
+A real BusyBox binary (statically linked, from Alpine's riscv64
+`busybox-static` package) runs too: its `cat` and `wc` applets work
+on files, and `wc` works on piped stdin, which the CLI now feeds to
+the guest's fd 0 when stdin is not a terminal:
+
+```console
+$ go run ./cmd/rish busybox wc wctest.txt
+        2         5        24 wctest.txt
+$ printf 'a b c\nd e\n' | go run ./cmd/rish busybox wc
+        2         5        10
+```
+
+BusyBox `gzip` and `ls` do not work yet; they are next on the
+roadmap.
 
 ## Roadmap
 
