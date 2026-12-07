@@ -13,13 +13,17 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 5. What works:
+Day 6. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
   OP-32), the RV64M multiply/divide extension, the RV64A atomic
   extension (LR/SC and the AMO read-modify-write instructions), and RVC
   compressed instructions
+- An FP register file with the F/D load/store instructions (FLW / FLD /
+  FSW / FSD and the compressed C.FLD / C.FSD / C.FLDSP / C.FSDSP) —
+  enough for `setjmp` / `longjmp` to save FP registers; FP arithmetic
+  is not implemented yet
 - Flat guest memory with checked load/store at every width
 - ELF64 loader for little-endian RISC-V, including `PT_INTERP`: the
   interpreter is loaded at its own bias and started first, with the
@@ -30,13 +34,16 @@ Day 5. What works:
 - Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`,
   `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`
-  (anonymous, bump-allocated), `munmap`, `mprotect`; anything else
-  returns `-ENOSYS`
-- A host-backed filesystem: `openat`, `close`, `lseek`, `fstat` and
-  `newfstatat` over real host files, with a guest descriptor table
-  (fd 0 reads from a caller-supplied stdin buffer, fds 1 and 2 are the
-  captured output, fds from 3 up are host files). Guest paths are
-  passed through to the host for now, like the interpreter lookup
+  (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`;
+  anything else returns `-ENOSYS`
+- A host-backed filesystem: `openat`, `close`, `lseek`, `fstat`,
+  `newfstatat` and `unlinkat` over real host files, with a guest
+  descriptor table whose entries are open file descriptions, as on
+  Linux: fd 0 starts as a caller-supplied stdin buffer and fds 1 and
+  2 as the captured output, fds from 3 up are host files, and `dup3`
+  can replace any of them (BusyBox gzip puts its input file on
+  stdin that way). Guest paths are passed through to the host for
+  now, like the interpreter lookup
 - A built-in guest program that prints `Hello, world!` through a raw
   `write` ecall, with no libc involved
 
@@ -86,15 +93,26 @@ $ printf 'a b c\nd e\n' | go run ./cmd/rish busybox wc
         2         5        10
 ```
 
-BusyBox `gzip` and `ls` do not work yet; they are next on the
-roadmap.
+BusyBox `gzip` works too — compressing and decompressing, to
+stdout, from stdin, and in place (the `.gz` is written and the
+original removed):
+
+```console
+$ go run ./cmd/rish busybox gzip -c file.txt | gzip -dc
+…
+$ go run ./cmd/rish busybox gzip -dc file.txt.gz
+…
+```
+
+BusyBox `ls` does not work yet; it is next on the roadmap. Setting
+`RISH_TRACE=1` logs every guest syscall to stderr.
 
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
 2. ~~Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)~~
 3. ~~Dynamic linking (`PT_INTERP`)~~
-4. A filesystem, then BusyBox: `cat` → `wc` → `gzip` → `ls`
+4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → `ls`
 5. BusyBox shell on musl, then an Alpine rootfs
 6. RVC (compressed instructions) and RV64M/A/F/D as programs demand them
 7. Signals, TTY, `poll`, sockets

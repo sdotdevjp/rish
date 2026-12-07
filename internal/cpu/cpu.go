@@ -4,8 +4,10 @@
 //
 // Reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged
 // ISA (RV32I/RV64I including the widening rules, RV64M, RV64A, and the
-// C extension's compressed instruction formats). The floating-point
-// extensions are not implemented yet.
+// C extension's compressed instruction formats). Of the F/D
+// extensions only the load/store instructions exist so far — enough
+// for setjmp/longjmp to save the callee-saved FP registers, which is
+// what current guests use them for; FP arithmetic is not implemented.
 package cpu
 
 import (
@@ -26,10 +28,13 @@ const (
 	Ebreak
 )
 
-// CPU holds the hart state: 32 general registers and the program counter.
+// CPU holds the hart state: 32 general registers, 32 floating-point
+// registers (raw bits; FLW results are NaN-boxed as the spec
+// requires) and the program counter.
 type CPU struct {
-	Regs [32]uint64 // x0 is hardwired to zero: writes to it are discarded.
-	PC   uint64
+	Regs  [32]uint64 // x0 is hardwired to zero: writes to it are discarded.
+	FRegs [32]uint64
+	PC    uint64
 	// LR/SC reservation. There is one hart, so a reservation is just
 	// the address of the last LR that no SC has consumed yet.
 	reservAddr  uint64
@@ -418,6 +423,38 @@ func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
 		default:
 			return Continue, illegal(c.PC, insn)
 		}
+	case 0x07: // LOAD-FP: FLW / FLD
+		addr := c.Reg(rs1) + uint64(immI(insn))
+		switch funct3 {
+		case 2: // FLW: the result is NaN-boxed in the 64-bit register
+			x, err := mem.ReadUint32(addr)
+			if err != nil {
+				return Continue, err
+			}
+			c.FRegs[rd] = uint64(x) | ^uint64(0xffffffff)
+		case 3: // FLD
+			x, err := mem.ReadUint64(addr)
+			if err != nil {
+				return Continue, err
+			}
+			c.FRegs[rd] = x
+		default:
+			return Continue, illegal(c.PC, insn)
+		}
+	case 0x27: // STORE-FP: FSW / FSD
+		addr := c.Reg(rs1) + uint64(immS(insn))
+		var err error
+		switch funct3 {
+		case 2: // FSW
+			err = mem.WriteUint32(addr, uint32(c.FRegs[rs2]))
+		case 3: // FSD
+			err = mem.WriteUint64(addr, c.FRegs[rs2])
+		default:
+			return Continue, illegal(c.PC, insn)
+		}
+		if err != nil {
+			return Continue, err
+		}
 	case 0x0f: // FENCE / FENCE.I: no-ops in a single-hart interpreter
 	case 0x73: // SYSTEM
 		switch insn >> 20 {
@@ -536,9 +573,8 @@ func mulDivW(funct3 uint32, a, b uint64) uint64 {
 }
 
 // stepCompressed decodes and executes one 16-bit RVC instruction.
-// The compressed register fields (rs1'/rs2'/rd') name x8..x15.
-// Floating-point compressed loads/stores (C.FLD/C.FSD and their SP
-// forms) are not implemented yet: there are no FP registers.
+// The compressed register fields (rs1'/rs2'/rd') name x8..x15 for
+// integer registers and f8..f15 for FP loads/stores.
 func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) {
 	pc := c.PC
 	nextPC := pc + 2
@@ -566,6 +602,12 @@ func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) 
 				return illegal()
 			}
 			c.SetReg(rp2, c.Reg(2)+imm)
+		case 1: // C.FLD
+			x, err := mem.ReadUint64(c.Reg(rp1) + uimmD)
+			if err != nil {
+				return Continue, err
+			}
+			c.FRegs[rp2] = x
 		case 2: // C.LW
 			x, err := mem.ReadUint32(c.Reg(rp1) + uimmW)
 			if err != nil {
@@ -578,6 +620,10 @@ func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) 
 				return Continue, err
 			}
 			c.SetReg(rp2, x)
+		case 5: // C.FSD
+			if err := mem.WriteUint64(c.Reg(rp1)+uimmD, c.FRegs[rp2]); err != nil {
+				return Continue, err
+			}
 		case 6: // C.SW
 			if err := mem.WriteUint32(c.Reg(rp1)+uimmW, uint32(c.Reg(rp2))); err != nil {
 				return Continue, err
@@ -586,7 +632,7 @@ func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) 
 			if err := mem.WriteUint64(c.Reg(rp1)+uimmD, c.Reg(rp2)); err != nil {
 				return Continue, err
 			}
-		default: // C.FLD / C.FSD / reserved
+		default: // reserved
 			return illegal()
 		}
 	case 1: // Quadrant 1: ALU, jumps, branches
@@ -665,6 +711,13 @@ func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) 
 			}
 			shamt := uint(((insn>>12)&0x1)<<5 | ((insn >> 2) & 0x1f))
 			c.SetReg(rd, c.Reg(rd)<<shamt)
+		case 1: // C.FLDSP
+			imm := uint64(((insn>>12)&0x1)<<5 | ((insn>>5)&0x3)<<3 | ((insn>>2)&0x7)<<6)
+			x, err := mem.ReadUint64(c.Reg(2) + imm)
+			if err != nil {
+				return Continue, err
+			}
+			c.FRegs[rd] = x
 		case 2: // C.LWSP
 			if rd == 0 {
 				return illegal()
@@ -704,6 +757,11 @@ func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) 
 			default: // C.ADD
 				c.SetReg(rd, c.Reg(rd)+c.Reg(rs2))
 			}
+		case 5: // C.FSDSP
+			imm := uint64(((insn>>10)&0x7)<<3 | ((insn>>7)&0x7)<<6)
+			if err := mem.WriteUint64(c.Reg(2)+imm, c.FRegs[rs2]); err != nil {
+				return Continue, err
+			}
 		case 6: // C.SWSP
 			imm := uint64(((insn>>9)&0xf)<<2 | ((insn>>7)&0x3)<<6)
 			if err := mem.WriteUint32(c.Reg(2)+imm, uint32(c.Reg(rs2))); err != nil {
@@ -714,7 +772,7 @@ func (c *CPU) stepCompressed(insn uint16, mem *memory.Memory) (StepKind, error) 
 			if err := mem.WriteUint64(c.Reg(2)+imm, c.Reg(rs2)); err != nil {
 				return Continue, err
 			}
-		default: // C.FLDSP / C.FSDSP
+		default: // reserved
 			return illegal()
 		}
 	default:

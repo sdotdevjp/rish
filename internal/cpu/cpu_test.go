@@ -233,6 +233,68 @@ func TestAtomicLRSCAndAMO(t *testing.T) {
 	}
 }
 
+// setjmp saves the callee-saved FP registers with FSD and C.FSD and
+// longjmp restores them with FLD and C.FLD; guests need those (and
+// FLW's NaN-boxing) long before they need FP arithmetic.
+func TestFPLoadStoreRoundtrip(t *testing.T) {
+	mem := memory.New(4096)
+	const bits1_5 = 0x3ff8000000000000 // 1.5 as a double
+	if err := mem.WriteUint64(512, bits1_5); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.WriteUint32(512+64, 0x3fc00000); err != nil { // 1.5f
+		t.Fatal(err)
+	}
+	prog32 := []uint32{
+		EncodeI(0x13, 10, 0, 0, 512), // addi a0, zero, 512
+		EncodeI(0x07, 8, 3, 10, 0),   // fld f8, 0(a0)
+		EncodeS(0x27, 3, 10, 8, 16),  // fsd f8, 16(a0)
+	}
+	for i, w := range prog32 {
+		if err := mem.WriteUint32(uint64(i*4), w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// c.fsd f8, 32(a0) at 12, then c.fld f10, 32(a0) at 14.
+	if err := mem.WriteUint16(12, 0xb100); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.WriteUint16(14, 0x3108); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.WriteUint32(16, EncodeI(0x07, 9, 3, 10, 16)); err != nil { // fld f9, 16(a0)
+		t.Fatal(err)
+	}
+	if err := mem.WriteUint32(20, EncodeI(0x07, 11, 2, 10, 64)); err != nil { // flw f11, 64(a0)
+		t.Fatal(err)
+	}
+	c := New(0)
+	for range 7 {
+		if _, err := c.Step(mem); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := c.FRegs[8]; got != bits1_5 {
+		t.Errorf("f8 = %#x, want %#x", got, uint64(bits1_5))
+	}
+	if got := c.FRegs[9]; got != bits1_5 {
+		t.Errorf("f9 (fld after fsd) = %#x, want %#x", got, uint64(bits1_5))
+	}
+	if got := c.FRegs[10]; got != bits1_5 {
+		t.Errorf("f10 (c.fld after c.fsd) = %#x, want %#x", got, uint64(bits1_5))
+	}
+	if got := c.FRegs[11]; got != 0xffffffff3fc00000 {
+		t.Errorf("f11 (flw) = %#x, want NaN-boxed 0xffffffff3fc00000", got)
+	}
+	stored, err := mem.ReadUint64(512 + 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored != bits1_5 {
+		t.Errorf("c.fsd stored %#x, want %#x", stored, uint64(bits1_5))
+	}
+}
+
 func TestEcallIsReportedToTheOuterLoop(t *testing.T) {
 	mem := memory.New(1024)
 	if err := mem.WriteUint32(0, EncodeEcall()); err != nil {
