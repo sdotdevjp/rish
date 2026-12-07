@@ -49,6 +49,7 @@ func readInterp(interp, progPath string) ([]byte, error) {
 
 func run() int {
 	m := machine.New(memSize, machine.CodeAddr)
+	m.Trace = os.Getenv("RISH_TRACE") != ""
 	// Feed piped or redirected host stdin to the guest's fd 0. A
 	// terminal is left alone so an interactive run never blocks
 	// waiting for input the guest cannot use yet.

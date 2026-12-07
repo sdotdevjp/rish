@@ -6,6 +6,7 @@ package machine
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/sdotdevjp/rish/internal/cpu"
@@ -55,6 +56,7 @@ type Machine struct {
 	Output   []byte // everything the guest wrote to fd 1 and 2, in order
 	Stdin    []byte // bytes the guest reads from fd 0; empty means EOF
 	ExitCode *int
+	Trace    bool // log every syscall to stderr (set from RISH_TRACE)
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
@@ -248,6 +250,10 @@ func (m *Machine) mmap(addr, length, flags uint64) uint64 {
 
 func (m *Machine) handleSyscall() {
 	n := m.CPU.Reg(17) // a7
+	if m.Trace {
+		fmt.Fprintf(os.Stderr, "syscall %d a0=%x a1=%x a2=%x a3=%x pc=%x\n",
+			n, m.CPU.Reg(10), m.CPU.Reg(11), m.CPU.Reg(12), m.CPU.Reg(13), m.CPU.PC)
+	}
 	a0 := m.CPU.Reg(10)
 	a1 := m.CPU.Reg(11)
 	a2 := m.CPU.Reg(12)
