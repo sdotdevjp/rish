@@ -14,14 +14,18 @@ import (
 // PT_INTERP lookup uses. A guest root directory can be layered on
 // later by rewriting paths in openat/newfstatat.
 //
-// File descriptors 0, 1 and 2 are the standard streams: 0 reads from
-// Machine.Stdin (empty means EOF), 1 and 2 append to Machine.Output.
-// Descriptors from 3 up are real host files held in Machine.fds.
+// Descriptors refer to open file descriptions, as on Linux: dup and
+// dup3 install another descriptor for the same description, so the
+// two share one file offset. A description is the guest's stdin (a
+// caller-supplied buffer), the guest's output (fds 1 and 2 at start),
+// or a real host file. Descriptors 0, 1 and 2 start as stdin, output
+// and output; a guest can replace them with dup3, which is how
+// BusyBox gzip puts its input file on stdin.
 //
 // Syscall numbers and constants follow the asm-generic ABI used by
-// RISC-V Linux: openat=56, close=57, lseek=62, newfstatat=79,
-// fstat=80, AT_FDCWD=-100, struct stat is the 128-byte asm-generic
-// layout.
+// RISC-V Linux: dup=23, dup3=24, unlinkat=35, openat=56, close=57, lseek=62,
+// newfstatat=79, fstat=80, AT_FDCWD=-100, struct stat is the 128-byte
+// asm-generic layout.
 
 const (
 	enoent  = ^uint64(1)  // -2
@@ -70,10 +74,38 @@ func (m *Machine) readGuestString(addr uint64) (string, error) {
 	return "", errors.New("guest string too long")
 }
 
+type descKind int
+
+const (
+	descStdin descKind = iota
+	descOutput
+	descFile
+)
+
+// fileDesc is one open file description: the thing descriptors
+// refer to.
+type fileDesc struct {
+	kind descKind
+	name string   // descStdin/descOutput: label fstat reports
+	file *os.File // descFile only
+	refs int      // descriptors referring to this description
+	pos  uint64   // descStdin only: read offset into Machine.Stdin
+}
+
 func (m *Machine) fdsInit() {
 	if m.fds == nil {
-		m.fds = make(map[uint64]*os.File)
+		m.fds = map[uint64]*fileDesc{
+			0: {kind: descStdin, name: "stdin", refs: 1},
+			1: {kind: descOutput, name: "stdout", refs: 1},
+			2: {kind: descOutput, name: "stderr", refs: 1},
+		}
 	}
+}
+
+// desc returns the description behind fd, or nil if it is not open.
+func (m *Machine) desc(fd uint64) *fileDesc {
+	m.fdsInit()
+	return m.fds[fd]
 }
 
 // openat opens a host file for the guest and returns its descriptor.
@@ -125,34 +157,94 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 	for m.fds[fd] != nil {
 		fd++
 	}
-	m.fds[fd] = f
+	m.fds[fd] = &fileDesc{kind: descFile, file: f, refs: 1}
 	return fd
 }
 
 func (m *Machine) closeFd(fd uint64) uint64 {
-	if fd <= 2 {
-		return 0 // the standard streams stay open
-	}
-	f := m.fds[fd]
-	if f == nil {
+	d := m.desc(fd)
+	if d == nil {
 		return ebadf
 	}
 	delete(m.fds, fd)
-	if err := f.Close(); err != nil {
+	d.refs--
+	if d.kind == descFile && d.refs == 0 {
+		if err := d.file.Close(); err != nil {
+			return errnoRet(err)
+		}
+	}
+	return 0
+}
+
+// unlinkat removes a name from the host filesystem; with
+// AT_REMOVEDIR it removes an empty directory instead, like rmdir.
+func (m *Machine) unlinkat(dirfd, pathAddr, flags uint64) uint64 {
+	const atRemovedir = 0x200
+	path, err := m.readGuestString(pathAddr)
+	if err != nil {
+		return efault
+	}
+	if dirfd != atFDCWD && (len(path) == 0 || path[0] != '/') {
+		return ebadf
+	}
+	if flags&atRemovedir != 0 {
+		err = syscall.Rmdir(path)
+	} else {
+		err = syscall.Unlink(path)
+	}
+	if err != nil {
 		return errnoRet(err)
 	}
 	return 0
 }
 
-func (m *Machine) lseek(fd, offset, whence uint64) uint64 {
-	f := m.fds[fd]
-	if f == nil {
-		if fd <= 2 {
-			return espipe
-		}
+// dupFd implements dup: the lowest free descriptor for the same
+// description as old.
+func (m *Machine) dupFd(old uint64) uint64 {
+	d := m.desc(old)
+	if d == nil {
 		return ebadf
 	}
-	pos, err := f.Seek(int64(offset), int(whence))
+	fd := uint64(0)
+	for m.fds[fd] != nil {
+		fd++
+	}
+	m.fds[fd] = d
+	d.refs++
+	return fd
+}
+
+// dup3 implements dup3: old's description installed on newfd,
+// closing newfd first if it was open. musl's dup2 lowers to this.
+func (m *Machine) dup3(old, newfd, flags uint64) uint64 {
+	const oCloexec = 0x80000
+	if flags&^oCloexec != 0 {
+		return einval
+	}
+	d := m.desc(old)
+	if d == nil {
+		return ebadf
+	}
+	if old == newfd {
+		return einval // dup3, unlike dup2, fails when old == new
+	}
+	if m.fds[newfd] != nil {
+		m.closeFd(newfd) // cannot fail: the descriptor is open
+	}
+	m.fds[newfd] = d
+	d.refs++
+	return newfd
+}
+
+func (m *Machine) lseek(fd, offset, whence uint64) uint64 {
+	d := m.desc(fd)
+	if d == nil {
+		return ebadf
+	}
+	if d.kind != descFile {
+		return espipe
+	}
+	pos, err := d.file.Seek(int64(offset), int(whence))
 	if err != nil {
 		return errnoRet(err)
 	}
@@ -162,33 +254,30 @@ func (m *Machine) lseek(fd, offset, whence uint64) uint64 {
 // readFd reads up to count bytes from fd into guest memory at buf.
 // Short reads are returned as-is, as the kernel allows.
 func (m *Machine) readFd(fd, buf, count uint64) uint64 {
-	if fd == 1 || fd == 2 {
+	d := m.desc(fd)
+	if d == nil || d.kind == descOutput {
 		return ebadf
 	}
-	if fd == 0 {
-		n := uint64(len(m.Stdin)) - m.stdinPos
+	if d.kind == descStdin {
+		n := uint64(len(m.Stdin)) - d.pos
 		if count < n {
 			n = count
 		}
 		if n == 0 {
 			return 0
 		}
-		if err := m.Mem.WriteBytes(buf, m.Stdin[m.stdinPos:m.stdinPos+n]); err != nil {
+		if err := m.Mem.WriteBytes(buf, m.Stdin[d.pos:d.pos+n]); err != nil {
 			return efault
 		}
-		m.stdinPos += n
+		d.pos += n
 		return n
-	}
-	f := m.fds[fd]
-	if f == nil {
-		return ebadf
 	}
 	chunk := count
 	if chunk > 1<<20 {
 		chunk = 1 << 20
 	}
 	tmp := make([]byte, chunk)
-	n, err := f.Read(tmp)
+	n, err := d.file.Read(tmp)
 	if n > 0 {
 		if werr := m.Mem.WriteBytes(buf, tmp[:n]); werr != nil {
 			return efault
@@ -203,7 +292,8 @@ func (m *Machine) readFd(fd, buf, count uint64) uint64 {
 
 // writeFd writes count bytes from guest memory at buf to fd.
 func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
-	if fd == 0 {
+	d := m.desc(fd)
+	if d == nil || d.kind == descStdin {
 		return ebadf
 	}
 	var total uint64
@@ -216,17 +306,15 @@ func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
 		if err := m.Mem.ReadBytes(buf+total, tmp); err != nil {
 			return efault
 		}
-		if fd == 1 || fd == 2 {
+		if d.kind == descOutput {
 			m.Output = append(m.Output, tmp...)
-		} else if f := m.fds[fd]; f != nil {
-			n, err := f.Write(tmp)
+		} else {
+			n, err := d.file.Write(tmp)
 			total += uint64(n)
 			if err != nil {
 				return errnoRet(err)
 			}
 			continue
-		} else {
-			return ebadf
 		}
 		total += chunk
 	}
@@ -235,7 +323,7 @@ func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
 
 // readvFd scatters a read across the guest iovecs at iov.
 func (m *Machine) readvFd(fd, iov, iovcnt uint64) uint64 {
-	if fd == 1 || fd == 2 {
+	if d := m.desc(fd); d == nil || d.kind == descOutput {
 		return ebadf
 	}
 	var total uint64
@@ -270,7 +358,7 @@ func (m *Machine) readvFd(fd, iov, iovcnt uint64) uint64 {
 // writevFd gathers a write from the guest iovecs at iov. It replaces
 // the stdout-only writev the machine started with.
 func (m *Machine) writevFd(fd, iov, iovcnt uint64) uint64 {
-	if fd != 1 && fd != 2 && m.fds[fd] == nil {
+	if d := m.desc(fd); d == nil || d.kind == descStdin {
 		return ebadf
 	}
 	var total uint64
@@ -378,15 +466,14 @@ func (s stdInfo) IsDir() bool        { return false }
 func (s stdInfo) Sys() any           { return nil }
 
 func (m *Machine) fstat(fd, bufAddr uint64) uint64 {
-	if fd <= 2 {
-		names := []string{"stdin", "stdout", "stderr"}
-		return m.writeStat(bufAddr, stdInfo{names[fd]})
-	}
-	f := m.fds[fd]
-	if f == nil {
+	d := m.desc(fd)
+	if d == nil {
 		return ebadf
 	}
-	info, err := f.Stat()
+	if d.kind != descFile {
+		return m.writeStat(bufAddr, stdInfo{d.name})
+	}
+	info, err := d.file.Stat()
 	if err != nil {
 		return errnoRet(err)
 	}

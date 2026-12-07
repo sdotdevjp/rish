@@ -180,6 +180,89 @@ func TestReadvScattersAcrossIovecs(t *testing.T) {
 	}
 }
 
+// BusyBox gzip opens its input file, then dup3's it onto stdin and
+// reads fd 0. The dup must share the file offset, and closing the
+// original descriptor must not close the file.
+func TestDup3FileOntoStdin(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.txt")
+	if err := os.WriteFile(path, []byte("dup3 target"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := New(0x10000, CodeAddr)
+	m.Stdin = []byte("real stdin")
+	putPath(t, m, path)
+	fd := m.syscallForTest(SysOpenat, atFDCWD, pathAddr, 0, 0)
+	if fd != 3 {
+		t.Fatalf("openat = %d, want fd 3", fd)
+	}
+	if ret := m.syscallForTest(SysDup3, fd, 0, 0, 0); ret != 0 {
+		t.Fatalf("dup3 = %d, want 0", int64(ret))
+	}
+	// Read part of the file through fd 0, close the original fd,
+	// and the rest still reads through fd 0 at the shared offset.
+	n := m.syscallForTest(SysRead, 0, bufAddr, 4, 0)
+	if n != 4 {
+		t.Fatalf("read via dup = %d, want 4", n)
+	}
+	if ret := m.syscallForTest(SysClose, fd, 0, 0, 0); ret != 0 {
+		t.Fatalf("close = %d, want 0", int64(ret))
+	}
+	n = m.syscallForTest(SysRead, 0, bufAddr+4, 64, 0)
+	got := make([]byte, 4+n)
+	if err := m.Mem.ReadBytes(bufAddr, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "dup3 target" {
+		t.Errorf("read via dup = %q, want %q", got, "dup3 target")
+	}
+	// dup3 with old == new is EINVAL, and a bad old fd is EBADF.
+	if ret := m.syscallForTest(SysDup3, 0, 0, 0, 0); ret != einval {
+		t.Errorf("dup3 same fd = %d, want -EINVAL", int64(ret))
+	}
+	if ret := m.syscallForTest(SysDup3, 9, 5, 0, 0); ret != ebadf {
+		t.Errorf("dup3 bad fd = %d, want -EBADF", int64(ret))
+	}
+}
+
+func TestDupPicksLowestFreeFd(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Stdin = []byte("abc")
+	// Close stdin, then dup of stdout lands on fd 0.
+	if ret := m.syscallForTest(SysClose, 0, 0, 0, 0); ret != 0 {
+		t.Fatalf("close stdin = %d, want 0", int64(ret))
+	}
+	if ret := m.syscallForTest(SysDup, 1, 0, 0, 0); ret != 0 {
+		t.Fatalf("dup = %d, want fd 0", int64(ret))
+	}
+	if err := m.Mem.WriteBytes(bufAddr, []byte("xy")); err != nil {
+		t.Fatal(err)
+	}
+	if n := m.syscallForTest(SysWrite, 0, bufAddr, 2, 0); n != 2 {
+		t.Fatalf("write via dup = %d, want 2", n)
+	}
+	if string(m.Output) != "xy" {
+		t.Errorf("output = %q, want %q", m.Output, "xy")
+	}
+}
+
+func TestUnlinkatRemovesFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gone.txt")
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := New(0x10000, CodeAddr)
+	putPath(t, m, path)
+	if ret := m.syscallForTest(SysUnlinkat, atFDCWD, pathAddr, 0, 0); ret != 0 {
+		t.Fatalf("unlinkat = %d, want 0", int64(ret))
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("file still exists after unlinkat (err = %v)", err)
+	}
+	if ret := m.syscallForTest(SysUnlinkat, atFDCWD, pathAddr, 0, 0); ret != enoent {
+		t.Errorf("unlinkat again = %d, want -ENOENT", int64(ret))
+	}
+}
+
 func TestStdinComesFromMachineStdin(t *testing.T) {
 	m := New(0x10000, CodeAddr)
 	m.Stdin = []byte("piped in")

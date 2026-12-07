@@ -14,7 +14,10 @@ import (
 )
 
 const (
+	SysDup           = 23
+	SysDup3          = 24
 	SysIoctl         = 29
+	SysUnlinkat      = 35
 	SysOpenat        = 56
 	SysClose         = 57
 	SysLseek         = 62
@@ -60,8 +63,7 @@ type Machine struct {
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
-	fds      map[uint64]*os.File
-	stdinPos uint64
+	fds      map[uint64]*fileDesc
 }
 
 func New(memSize int, entry uint64) *Machine {
@@ -260,6 +262,12 @@ func (m *Machine) handleSyscall() {
 	a3 := m.CPU.Reg(13)
 	var ret uint64
 	switch n {
+	case SysDup:
+		ret = m.dupFd(a0)
+	case SysDup3:
+		ret = m.dup3(a0, a1, a2)
+	case SysUnlinkat:
+		ret = m.unlinkat(a0, a1, a2)
 	case SysOpenat:
 		ret = m.openat(a0, a1, a2, a3)
 	case SysClose:
@@ -281,7 +289,7 @@ func (m *Machine) handleSyscall() {
 	case SysIoctl:
 		// No terminal exists yet; musl probes stdout with TIOCGWINSZ
 		// and treats ENOTTY as "not a tty", which is all it needs.
-		if a0 <= 2 {
+		if m.desc(a0) != nil {
 			ret = enotty
 		} else {
 			ret = ebadf
