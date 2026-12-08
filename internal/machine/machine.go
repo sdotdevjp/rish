@@ -20,6 +20,7 @@ const (
 	SysUnlinkat      = 35
 	SysOpenat        = 56
 	SysClose         = 57
+	SysGetdents64    = 61
 	SysLseek         = 62
 	SysRead          = 63
 	SysWrite         = 64
@@ -272,6 +273,8 @@ func (m *Machine) handleSyscall() {
 		ret = m.openat(a0, a1, a2, a3)
 	case SysClose:
 		ret = m.closeFd(a0)
+	case SysGetdents64:
+		ret = m.getdents64(a0, a1, a2)
 	case SysLseek:
 		ret = m.lseek(a0, a1, a2)
 	case SysWrite:

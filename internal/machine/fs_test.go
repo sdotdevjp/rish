@@ -263,6 +263,152 @@ func TestUnlinkatRemovesFile(t *testing.T) {
 	}
 }
 
+// dirEntForTest is one parsed struct linux_dirent64 record.
+type dirEntForTest struct {
+	off    uint64
+	reclen uint16
+	typ    byte
+	name   string
+}
+
+func parseDirents(t *testing.T, m *Machine, addr, n uint64) []dirEntForTest {
+	t.Helper()
+	buf := make([]byte, n)
+	if err := m.Mem.ReadBytes(addr, buf); err != nil {
+		t.Fatal(err)
+	}
+	var out []dirEntForTest
+	for len(buf) > 0 {
+		reclen := uint16(buf[16]) | uint16(buf[17])<<8
+		if reclen < 24 || int(reclen) > len(buf) {
+			t.Fatalf("bad d_reclen %d in %d remaining bytes", reclen, len(buf))
+		}
+		rec := buf[:reclen]
+		name := rec[19:]
+		end := 0
+		for end < len(name) && name[end] != 0 {
+			end++
+		}
+		out = append(out, dirEntForTest{
+			off:    uint64(rec[8]) | uint64(rec[9])<<8 | uint64(rec[10])<<16 | uint64(rec[11])<<24 | uint64(rec[12])<<32 | uint64(rec[13])<<40 | uint64(rec[14])<<48 | uint64(rec[15])<<56,
+			reclen: reclen,
+			typ:    rec[18],
+			name:   string(name[:end]),
+		})
+		buf = buf[reclen:]
+	}
+	return out
+}
+
+func TestGetdents64ListsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := New(0x10000, CodeAddr)
+	putPath(t, m, dir)
+	fd := m.syscallForTest(SysOpenat, atFDCWD, pathAddr, 0|oDirectory, 0)
+	if fd != 3 {
+		t.Fatalf("openat dir = %d, want fd 3", fd)
+	}
+	n := m.syscallForTest(SysGetdents64, fd, bufAddr, 4096, 0)
+	if int64(n) < 0 {
+		t.Fatalf("getdents64 = %d, want byte count", int64(n))
+	}
+	ents := parseDirents(t, m, bufAddr, n)
+	if len(ents) != 4 {
+		t.Fatalf("got %d entries, want 4 (., .., b.txt, sub)", len(ents))
+	}
+	byName := map[string]dirEntForTest{}
+	for i, e := range ents {
+		byName[e.name] = e
+		if e.off != uint64(i+1) {
+			t.Errorf("entry %q d_off = %d, want %d (next index)", e.name, e.off, i+1)
+		}
+		if e.reclen%8 != 0 {
+			t.Errorf("entry %q d_reclen = %d, want multiple of 8", e.name, e.reclen)
+		}
+	}
+	if e := byName["."]; e.typ != dtDir {
+		t.Errorf(". d_type = %d, want DT_DIR (%d)", e.typ, dtDir)
+	}
+	if e := byName[".."]; e.typ != dtDir {
+		t.Errorf(".. d_type = %d, want DT_DIR (%d)", e.typ, dtDir)
+	}
+	if e := byName["b.txt"]; e.typ != dtReg {
+		t.Errorf("b.txt d_type = %d, want DT_REG (%d)", e.typ, dtReg)
+	}
+	if e := byName["sub"]; e.typ != dtDir {
+		t.Errorf("sub d_type = %d, want DT_DIR (%d)", e.typ, dtDir)
+	}
+	// End of directory, then a rewind through lseek lists it again.
+	if n := m.syscallForTest(SysGetdents64, fd, bufAddr, 4096, 0); n != 0 {
+		t.Errorf("getdents64 at end = %d, want 0", n)
+	}
+	if pos := m.syscallForTest(SysLseek, fd, 0, 0, 0); pos != 0 {
+		t.Fatalf("lseek rewind = %d, want 0", pos)
+	}
+	if n := m.syscallForTest(SysGetdents64, fd, bufAddr, 4096, 0); n == 0 {
+		t.Error("getdents64 after rewind = 0, want entries again")
+	}
+}
+
+func TestGetdents64SmallBufferAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "only.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := New(0x10000, CodeAddr)
+	putPath(t, m, dir)
+	fd := m.syscallForTest(SysOpenat, atFDCWD, pathAddr, 0|oDirectory, 0)
+	if fd != 3 {
+		t.Fatalf("openat dir = %d, want fd 3", fd)
+	}
+	// A 32-byte buffer holds exactly one record at a time ("."
+	// and ".." take 24 bytes, "only.txt" takes 32): 3 entries,
+	// then EOF.
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		n := m.syscallForTest(SysGetdents64, fd, bufAddr, 32, 0)
+		if int64(n) < 0 {
+			t.Fatalf("getdents64 step %d = %d, want a record", i, int64(n))
+		}
+		ents := parseDirents(t, m, bufAddr, n)
+		if len(ents) != 1 {
+			t.Fatalf("step %d parsed %d entries, want 1", i, len(ents))
+		}
+		seen[ents[0].name] = true
+	}
+	for _, want := range []string{".", "..", "only.txt"} {
+		if !seen[want] {
+			t.Errorf("never saw entry %q", want)
+		}
+	}
+	if n := m.syscallForTest(SysGetdents64, fd, bufAddr, 32, 0); n != 0 {
+		t.Errorf("getdents64 at end = %d, want 0", n)
+	}
+	// After a rewind, a buffer too small for even "." is EINVAL.
+	if pos := m.syscallForTest(SysLseek, fd, 0, 0, 0); pos != 0 {
+		t.Fatalf("lseek rewind = %d, want 0", pos)
+	}
+	if ret := m.syscallForTest(SysGetdents64, fd, bufAddr, 16, 0); ret != einval {
+		t.Errorf("getdents64 tiny buffer = %d, want -EINVAL", int64(ret))
+	}
+	// A regular file is ENOTDIR; a bad descriptor is EBADF.
+	filePath := filepath.Join(dir, "only.txt")
+	putPath(t, m, filePath)
+	ffd := m.syscallForTest(SysOpenat, atFDCWD, pathAddr, 0, 0)
+	if ret := m.syscallForTest(SysGetdents64, ffd, bufAddr, 4096, 0); ret != enotdir {
+		t.Errorf("getdents64 on file = %d, want -ENOTDIR", int64(ret))
+	}
+	if ret := m.syscallForTest(SysGetdents64, 42, bufAddr, 4096, 0); ret != ebadf {
+		t.Errorf("getdents64 bad fd = %d, want -EBADF", int64(ret))
+	}
+}
+
 func TestStdinComesFromMachineStdin(t *testing.T) {
 	m := New(0x10000, CodeAddr)
 	m.Stdin = []byte("piped in")

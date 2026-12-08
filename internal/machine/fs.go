@@ -23,9 +23,9 @@ import (
 // BusyBox gzip puts its input file on stdin.
 //
 // Syscall numbers and constants follow the asm-generic ABI used by
-// RISC-V Linux: dup=23, dup3=24, unlinkat=35, openat=56, close=57, lseek=62,
-// newfstatat=79, fstat=80, AT_FDCWD=-100, struct stat is the 128-byte
-// asm-generic layout.
+// RISC-V Linux: dup=23, dup3=24, unlinkat=35, openat=56, close=57,
+// getdents64=61, lseek=62, newfstatat=79, fstat=80, AT_FDCWD=-100,
+// struct stat is the 128-byte asm-generic layout.
 
 const (
 	enoent  = ^uint64(1)  // -2
@@ -90,6 +90,21 @@ type fileDesc struct {
 	file *os.File // descFile only
 	refs int      // descriptors referring to this description
 	pos  uint64   // descStdin only: read offset into Machine.Stdin
+
+	// Directory snapshot for getdents64, taken lazily on the first
+	// call: the entries in host order, with "." and ".." first, as
+	// the kernel presents them. dirPos is the index of the next
+	// entry to hand out; it is also the d_off cookie space, so
+	// lseek on the descriptor seeks by entry index.
+	dirEntries []dirEnt
+	dirPos     int
+}
+
+// dirEnt is one cached directory entry for getdents64.
+type dirEnt struct {
+	ino  uint64
+	typ  byte // DT_* value
+	name string
 }
 
 func (m *Machine) fdsInit() {
@@ -244,11 +259,159 @@ func (m *Machine) lseek(fd, offset, whence uint64) uint64 {
 	if d.kind != descFile {
 		return espipe
 	}
+	if d.dirEntries != nil {
+		// A directory with a getdents64 snapshot seeks by entry
+		// index, the same space its d_off cookies use: this is
+		// what rewinddir relies on.
+		var pos int
+		switch whence {
+		case 0: // SEEK_SET
+			pos = int(int64(offset))
+		case 1: // SEEK_CUR
+			pos = d.dirPos + int(int64(offset))
+		default:
+			return einval
+		}
+		if pos < 0 || pos > len(d.dirEntries) {
+			return einval
+		}
+		d.dirPos = pos
+		return uint64(pos)
+	}
 	pos, err := d.file.Seek(int64(offset), int(whence))
 	if err != nil {
 		return errnoRet(err)
 	}
 	return uint64(pos)
+}
+
+// d_type values for struct linux_dirent64 (the kernel's DT_*
+// constants).
+const (
+	dtUnknown = 0
+	dtFifo    = 1
+	dtChr     = 2
+	dtDir     = 4
+	dtBlk     = 6
+	dtReg     = 8
+	dtLnk     = 10
+	dtSock    = 12
+)
+
+// direntType converts a host file mode to a DT_* value.
+func direntType(mode os.FileMode) byte {
+	switch {
+	case mode.IsDir():
+		return dtDir
+	case mode&os.ModeSymlink != 0:
+		return dtLnk
+	case mode&os.ModeCharDevice != 0:
+		return dtChr
+	case mode&os.ModeDevice != 0:
+		return dtBlk
+	case mode&os.ModeNamedPipe != 0:
+		return dtFifo
+	case mode&os.ModeSocket != 0:
+		return dtSock
+	case mode.IsRegular():
+		return dtReg
+	}
+	return dtUnknown
+}
+
+// hostIno returns the host inode number behind info, or 1 when the
+// host does not expose one.
+func hostIno(info os.FileInfo) uint64 {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Ino != 0 {
+		return st.Ino
+	}
+	return 1
+}
+
+// loadDir snapshots the directory behind d into d.dirEntries,
+// synthesizing the "." and ".." entries the kernel's filesystems
+// return but host directory listings omit.
+func (m *Machine) loadDir(d *fileDesc) uint64 {
+	info, err := d.file.Stat()
+	if err != nil {
+		return errnoRet(err)
+	}
+	if !info.IsDir() {
+		return enotdir
+	}
+	infos, err := d.file.Readdir(-1)
+	if err != nil {
+		return errnoRet(err)
+	}
+	parentIno := hostIno(info)
+	if parent, err := os.Stat(d.file.Name() + "/.."); err == nil {
+		parentIno = hostIno(parent)
+	}
+	entries := []dirEnt{
+		{ino: hostIno(info), typ: dtDir, name: "."},
+		{ino: parentIno, typ: dtDir, name: ".."},
+	}
+	for _, fi := range infos {
+		entries = append(entries, dirEnt{
+			ino:  hostIno(fi),
+			typ:  direntType(fi.Mode()),
+			name: fi.Name(),
+		})
+	}
+	d.dirEntries = entries
+	d.dirPos = 0
+	return 0
+}
+
+// getdents64 fills buf with struct linux_dirent64 records:
+// d_ino (u64), d_off (i64), d_reclen (u16), d_type (u8), then the
+// NUL-terminated name, with d_reclen covering the whole record
+// padded up to a multiple of 8 (19-byte header + name + NUL).
+// d_off is the index of the next entry, the cookie a later lseek
+// on the descriptor resumes from. A buffer too small for the next
+// entry is EINVAL, a non-directory is ENOTDIR, and the end of the
+// directory returns 0, all as the kernel does.
+func (m *Machine) getdents64(fd, buf, count uint64) uint64 {
+	d := m.desc(fd)
+	if d == nil {
+		return ebadf
+	}
+	if d.kind != descFile {
+		return enotdir
+	}
+	if d.dirEntries == nil {
+		if ret := m.loadDir(d); ret != 0 {
+			return ret
+		}
+	}
+	var out []byte
+	pos := d.dirPos
+	for pos < len(d.dirEntries) {
+		e := d.dirEntries[pos]
+		reclen := (19 + len(e.name) + 1 + 7) &^ 7
+		if uint64(len(out))+uint64(reclen) > count {
+			break
+		}
+		rec := make([]byte, reclen)
+		binary.LittleEndian.PutUint64(rec[0:], e.ino)
+		binary.LittleEndian.PutUint64(rec[8:], uint64(pos+1))
+		binary.LittleEndian.PutUint16(rec[16:], uint16(reclen))
+		rec[18] = e.typ
+		copy(rec[19:], e.name)
+		out = append(out, rec...)
+		pos++
+	}
+	if len(out) == 0 {
+		if pos < len(d.dirEntries) {
+			return einval // the next entry does not fit in count
+		}
+		return 0 // end of directory
+	}
+	if err := m.Mem.WriteBytes(buf, out); err != nil {
+		return efault
+	}
+	d.dirPos = pos
+	return uint64(len(out))
 }
 
 // readFd reads up to count bytes from fd into guest memory at buf.
