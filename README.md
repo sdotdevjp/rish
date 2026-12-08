@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 6. What works:
+Day 7. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -34,10 +34,11 @@ Day 6. What works:
 - Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`,
   `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`
-  (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`;
-  anything else returns `-ENOSYS`
+  (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
+  `getdents64`; anything else returns `-ENOSYS`
 - A host-backed filesystem: `openat`, `close`, `lseek`, `fstat`,
-  `newfstatat` and `unlinkat` over real host files, with a guest
+  `newfstatat`, `unlinkat` and `getdents64` over real host files,
+  with a guest
   descriptor table whose entries are open file descriptions, as on
   Linux: fd 0 starts as a caller-supplied stdin buffer and fds 1 and
   2 as the captured output, fds from 3 up are host files, and `dup3`
@@ -82,8 +83,8 @@ $ go run ./cmd/rish cat-musl /etc/hostname
 ```
 
 A real BusyBox binary (statically linked, from Alpine's riscv64
-`busybox-static` package) runs too: its `cat` and `wc` applets work
-on files, and `wc` works on piped stdin, which the CLI now feeds to
+`busybox-static` package) runs too: its `cat`, `wc` and `ls` applets
+work on files, and `wc` works on piped stdin, which the CLI now feeds to
 the guest's fd 0 when stdin is not a terminal:
 
 ```console
@@ -104,15 +105,29 @@ $ go run ./cmd/rish busybox gzip -dc file.txt.gz
 …
 ```
 
-BusyBox `ls` does not work yet; it is next on the roadmap. Setting
-`RISH_TRACE=1` logs every guest syscall to stderr.
+BusyBox `ls` works too, in the current directory or on a path,
+including `-l` listings (directory entries come from `getdents64`,
+which snapshots the host directory and serves entries by index —
+the same index space its `d_off` cookies and directory `lseek`
+use):
+
+```console
+$ go run ./cmd/rish busybox ls
+a.txt
+b.log
+subdir
+$ go run ./cmd/rish busybox ls /nonexistent
+ls: /nonexistent: No such file or directory
+```
+
+Setting `RISH_TRACE=1` logs every guest syscall to stderr.
 
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
 2. ~~Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)~~
 3. ~~Dynamic linking (`PT_INTERP`)~~
-4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → `ls`
+4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
 5. BusyBox shell on musl, then an Alpine rootfs
 6. RVC (compressed instructions) and RV64M/A/F/D as programs demand them
 7. Signals, TTY, `poll`, sockets
