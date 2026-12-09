@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 7. What works:
+Day 8. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -35,7 +35,19 @@ Day 7. What works:
   `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`
   (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
-  `getdents64`; anything else returns `-ENOSYS`
+  `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
+  `getpid` and the other id syscalls; anything else returns `-ENOSYS`
+- Processes: `clone`, `execve` and `wait4`. There is only ever one
+  running process: a forked child runs to completion inside the
+  `clone` syscall, on a copy of the parent's memory and a descriptor
+  table that shares the parent's open file descriptions, and leaves
+  a zombie status for the parent's `wait4`. Pipes are in-memory
+  buffers, so a pipeline's producer finishes (and closes its end)
+  before the consumer starts. `execve` loads a fresh image with the
+  caller's argv and envp; a path that does not resolve to a RISC-V
+  executable on the host falls back to the program the machine was
+  started with, which is how a shell re-executes its own multi-call
+  binary for applets
 - A host-backed filesystem: `openat`, `close`, `lseek`, `fstat`,
   `newfstatat`, `unlinkat` and `getdents64` over real host files,
   with a guest
@@ -120,6 +132,19 @@ $ go run ./cmd/rish busybox ls /nonexistent
 ls: /nonexistent: No such file or directory
 ```
 
+The BusyBox shell works too — scripts and `sh -c`, external
+commands, pipelines, redirections, command substitution, functions
+and exit statuses:
+
+```console
+$ go run ./cmd/rish busybox sh -c 'cat file.txt | wc -l'
+        1
+$ printf 'x=$(cat file.txt)\necho "got: $x"\nexit 3\n' | go run ./cmd/rish busybox sh
+got: …
+$ echo $?
+3
+```
+
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
 
 ## Roadmap
@@ -128,7 +153,7 @@ Setting `RISH_TRACE=1` logs every guest syscall to stderr.
 2. ~~Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)~~
 3. ~~Dynamic linking (`PT_INTERP`)~~
 4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
-5. BusyBox shell on musl, then an Alpine rootfs
+5. ~~BusyBox shell on musl~~, then an Alpine rootfs
 6. RVC (compressed instructions) and RV64M/A/F/D as programs demand them
 7. Signals, TTY, `poll`, sockets
 8. Front-ends: Web (Wasm) first, then Android and iOS
