@@ -60,6 +60,7 @@ func run() int {
 	}
 	if len(os.Args) > 1 {
 		path := os.Args[1]
+		m.SelfPath = path
 		bytes, err := os.ReadFile(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rish: cannot read %s: %v\n", path, err)

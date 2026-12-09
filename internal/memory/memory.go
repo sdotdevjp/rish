@@ -24,6 +24,21 @@ func (m *Memory) Size() uint64 {
 	return uint64(len(m.data))
 }
 
+// Snapshot returns a copy of the whole memory contents. Together with
+// Restore it is how the machine implements fork: the parent's memory
+// is snapshotted before the child runs and restored when it exits.
+func (m *Memory) Snapshot() []byte {
+	out := make([]byte, len(m.data))
+	copy(out, m.data)
+	return out
+}
+
+// Restore replaces the memory contents with a snapshot taken earlier
+// (which must have the same size).
+func (m *Memory) Restore(snap []byte) {
+	copy(m.data, snap)
+}
+
 func (m *Memory) slice(addr uint64, length int) ([]byte, error) {
 	if length < 0 || addr > uint64(len(m.data)) || uint64(length) > uint64(len(m.data))-addr {
 		return nil, fmt.Errorf("guest memory access out of bounds: addr=%#x len=%d size=%#x", addr, length, len(m.data))

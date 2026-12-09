@@ -23,9 +23,10 @@ import (
 // BusyBox gzip puts its input file on stdin.
 //
 // Syscall numbers and constants follow the asm-generic ABI used by
-// RISC-V Linux: dup=23, dup3=24, unlinkat=35, openat=56, close=57,
-// getdents64=61, lseek=62, newfstatat=79, fstat=80, AT_FDCWD=-100,
-// struct stat is the 128-byte asm-generic layout.
+// RISC-V Linux: dup=23, dup3=24, fcntl=25, unlinkat=35, openat=56,
+// close=57, pipe2=59, getdents64=61, lseek=62, newfstatat=79,
+// fstat=80, AT_FDCWD=-100, struct stat is the 128-byte asm-generic
+// layout.
 
 const (
 	enoent  = ^uint64(1)  // -2
@@ -80,16 +81,31 @@ const (
 	descStdin descKind = iota
 	descOutput
 	descFile
+	descPipeRead
+	descPipeWrite
 )
+
+// pipeState is the shared buffer behind a pair of pipe descriptions.
+// Execution is sequential (a forked child runs to completion before
+// its parent resumes), so the buffer never needs to block a writer:
+// everything a producer writes is buffered until a reader drains it.
+// readers and writers count the open descriptions for each end; a
+// read on an empty buffer whose writers are all gone is EOF.
+type pipeState struct {
+	data    []byte
+	readers int
+	writers int
+}
 
 // fileDesc is one open file description: the thing descriptors
 // refer to.
 type fileDesc struct {
 	kind descKind
-	name string   // descStdin/descOutput: label fstat reports
-	file *os.File // descFile only
-	refs int      // descriptors referring to this description
-	pos  uint64   // descStdin only: read offset into Machine.Stdin
+	name string     // descStdin/descOutput: label fstat reports
+	file *os.File   // descFile only
+	refs int        // descriptors referring to this description
+	pos  uint64     // descStdin only: read offset into Machine.Stdin
+	pipe *pipeState // descPipeRead/descPipeWrite only
 
 	// Directory snapshot for getdents64, taken lazily on the first
 	// call: the entries in host order, with "." and ".." first, as
@@ -176,17 +192,112 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 	return fd
 }
 
+// retain records one more descriptor referring to d, keeping the
+// pipe end counts in step.
+func (d *fileDesc) retain() {
+	d.refs++
+	if d.pipe != nil {
+		if d.kind == descPipeWrite {
+			d.pipe.writers++
+		} else {
+			d.pipe.readers++
+		}
+	}
+}
+
+// release drops one descriptor's reference to d, closing the host
+// file when the last descriptor for a file description goes away.
+func (d *fileDesc) release() {
+	d.refs--
+	if d.pipe != nil {
+		if d.kind == descPipeWrite {
+			d.pipe.writers--
+		} else {
+			d.pipe.readers--
+		}
+	}
+	if d.kind == descFile && d.refs == 0 {
+		d.file.Close()
+	}
+}
+
 func (m *Machine) closeFd(fd uint64) uint64 {
 	d := m.desc(fd)
 	if d == nil {
 		return ebadf
 	}
 	delete(m.fds, fd)
-	d.refs--
-	if d.kind == descFile && d.refs == 0 {
-		if err := d.file.Close(); err != nil {
-			return errnoRet(err)
+	d.release()
+	return 0
+}
+
+// fcntl implements the descriptor operations a shell needs:
+// F_DUPFD and F_DUPFD_CLOEXEC (duplicate to the lowest free
+// descriptor at or above arg — ash moves redirection descriptors
+// above fd 9 with this), and the flag queries, which report and
+// accept flags rish does not model yet (close-on-exec is tracked
+// nowhere; execve keeps every descriptor).
+func (m *Machine) fcntl(fd, cmd, arg uint64) uint64 {
+	const (
+		fDupfd        = 0
+		fGetfd        = 1
+		fSetfd        = 2
+		fGetfl        = 3
+		fSetfl        = 4
+		fDupfdCloexec = 1030
+	)
+	switch cmd {
+	case fDupfd, fDupfdCloexec:
+		d := m.desc(fd)
+		if d == nil {
+			return ebadf
 		}
+		m.fdsInit()
+		newfd := arg
+		for m.fds[newfd] != nil {
+			newfd++
+		}
+		m.fds[newfd] = d
+		d.retain()
+		return newfd
+	case fGetfd, fGetfl:
+		if m.desc(fd) == nil {
+			return ebadf
+		}
+		return 0
+	case fSetfd, fSetfl:
+		if m.desc(fd) == nil {
+			return ebadf
+		}
+		return 0
+	}
+	return einval
+}
+
+// pipe2 creates a pipe: an in-memory buffer with a read and a write
+// description, installed on the two lowest free descriptors, whose
+// numbers are written to the guest's int pipefd[2] at addr.
+func (m *Machine) pipe2(addr, flags uint64) uint64 {
+	p := &pipeState{}
+	rd := &fileDesc{kind: descPipeRead, name: "pipe", pipe: p, refs: 1}
+	wd := &fileDesc{kind: descPipeWrite, name: "pipe", pipe: p, refs: 1}
+	p.readers, p.writers = 1, 1
+	m.fdsInit()
+	var fds [2]uint64
+	n := 0
+	for fd := uint64(0); n < 2; fd++ {
+		if m.fds[fd] == nil {
+			fds[n] = fd
+			n++
+		}
+	}
+	m.fds[fds[0]] = rd
+	m.fds[fds[1]] = wd
+	var buf [8]byte
+	binary.LittleEndian.PutUint32(buf[0:], uint32(fds[0]))
+	binary.LittleEndian.PutUint32(buf[4:], uint32(fds[1]))
+	if err := m.Mem.WriteBytes(addr, buf[:]); err != nil {
+		return efault
 	}
 	return 0
 }
@@ -225,7 +336,7 @@ func (m *Machine) dupFd(old uint64) uint64 {
 		fd++
 	}
 	m.fds[fd] = d
-	d.refs++
+	d.retain()
 	return fd
 }
 
@@ -247,7 +358,7 @@ func (m *Machine) dup3(old, newfd, flags uint64) uint64 {
 		m.closeFd(newfd) // cannot fail: the descriptor is open
 	}
 	m.fds[newfd] = d
-	d.refs++
+	d.retain()
 	return newfd
 }
 
@@ -418,8 +529,28 @@ func (m *Machine) getdents64(fd, buf, count uint64) uint64 {
 // Short reads are returned as-is, as the kernel allows.
 func (m *Machine) readFd(fd, buf, count uint64) uint64 {
 	d := m.desc(fd)
-	if d == nil || d.kind == descOutput {
+	if d == nil || d.kind == descOutput || d.kind == descPipeWrite {
 		return ebadf
+	}
+	if d.kind == descPipeRead {
+		p := d.pipe
+		if len(p.data) == 0 {
+			// No other process can run while this one does, so an
+			// empty pipe can never fill: EOF is the only answer
+			// that cannot deadlock the guest. This is exact once
+			// every writer has closed, and the sequential fork
+			// model guarantees producers have already finished.
+			return 0
+		}
+		n := count
+		if uint64(len(p.data)) < n {
+			n = uint64(len(p.data))
+		}
+		if err := m.Mem.WriteBytes(buf, p.data[:n]); err != nil {
+			return efault
+		}
+		p.data = p.data[n:]
+		return n
 	}
 	if d.kind == descStdin {
 		n := uint64(len(m.Stdin)) - d.pos
@@ -453,11 +584,24 @@ func (m *Machine) readFd(fd, buf, count uint64) uint64 {
 	return 0
 }
 
+const epipe = ^uint64(31) // -32
+
 // writeFd writes count bytes from guest memory at buf to fd.
 func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
 	d := m.desc(fd)
-	if d == nil || d.kind == descStdin {
+	if d == nil || d.kind == descStdin || d.kind == descPipeRead {
 		return ebadf
+	}
+	if d.kind == descPipeWrite {
+		if d.pipe.readers == 0 {
+			return epipe
+		}
+		tmp := make([]byte, count)
+		if err := m.Mem.ReadBytes(buf, tmp); err != nil {
+			return efault
+		}
+		d.pipe.data = append(d.pipe.data, tmp...)
+		return count
 	}
 	var total uint64
 	for total < count {
@@ -628,10 +772,23 @@ func (s stdInfo) ModTime() time.Time { return time.Time{} }
 func (s stdInfo) IsDir() bool        { return false }
 func (s stdInfo) Sys() any           { return nil }
 
+// pipeInfo is stdInfo for a pipe end: a FIFO with no size.
+type pipeInfo struct{ name string }
+
+func (s pipeInfo) Name() string       { return s.name }
+func (s pipeInfo) Size() int64        { return 0 }
+func (s pipeInfo) Mode() os.FileMode  { return os.ModeNamedPipe | 0o600 }
+func (s pipeInfo) ModTime() time.Time { return time.Time{} }
+func (s pipeInfo) IsDir() bool        { return false }
+func (s pipeInfo) Sys() any           { return nil }
+
 func (m *Machine) fstat(fd, bufAddr uint64) uint64 {
 	d := m.desc(fd)
 	if d == nil {
 		return ebadf
+	}
+	if d.pipe != nil {
+		return m.writeStat(bufAddr, pipeInfo{d.name})
 	}
 	if d.kind != descFile {
 		return m.writeStat(bufAddr, stdInfo{d.name})

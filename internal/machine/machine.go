@@ -16,10 +16,15 @@ import (
 const (
 	SysDup           = 23
 	SysDup3          = 24
+	SysFcntl         = 25
 	SysIoctl         = 29
 	SysUnlinkat      = 35
+	SysGetcwd        = 17
+	SysChdir         = 49
+	SysFchdir        = 50
 	SysOpenat        = 56
 	SysClose         = 57
+	SysPipe2         = 59
 	SysGetdents64    = 61
 	SysLseek         = 62
 	SysRead          = 63
@@ -33,10 +38,19 @@ const (
 	SysSetTidAddress = 96
 	SysSetRobustList = 99
 	SysUname         = 160
+	SysGetpid        = 172
+	SysGeteuid       = 173
+	SysGetuid        = 174
+	SysGetgid        = 175
+	SysGetegid       = 176
+	SysGettid        = 178
 	SysBrk           = 214
 	SysMunmap        = 215
+	SysClone         = 220
+	SysExecve        = 221
 	SysMmap          = 222
 	SysMprotect      = 226
+	SysWait4         = 260
 	SysPrlimit64     = 261
 )
 
@@ -61,10 +75,26 @@ type Machine struct {
 	Stdin    []byte // bytes the guest reads from fd 0; empty means EOF
 	ExitCode *int
 	Trace    bool // log every syscall to stderr (set from RISH_TRACE)
+	// SelfPath is the host path of the program the machine was
+	// started with. execve falls back to it when the guest path does
+	// not resolve to a RISC-V executable on the host — how a shell
+	// re-executes its own binary for applets whose links live in a
+	// guest rootfs rish does not have yet.
+	SelfPath string
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
 	fds      map[uint64]*fileDesc
+
+	// Process state for clone/wait4. There is only ever one running
+	// process: a forked child runs to completion inside the clone
+	// syscall (see proc.go), leaving a zombie its parent reaps.
+	pid          uint64
+	nextPid      uint64
+	liveChildren int // forked children not yet reaped by wait4
+	zombies      map[uint64]uint64
+	runErr       error // fatal error from a nested (child) run
+	stepLimit    uint64
 }
 
 func New(memSize int, entry uint64) *Machine {
@@ -74,9 +104,16 @@ func New(memSize int, entry uint64) *Machine {
 // Run executes until the guest exits (or faults). maxSteps is a safety
 // net against runaway guests, not a scheduling policy.
 func (m *Machine) Run(maxSteps uint64) error {
+	m.stepLimit = maxSteps
+	return m.runLoop()
+}
+
+// runLoop is Run's loop, also used to run a forked child to completion
+// inside the clone syscall.
+func (m *Machine) runLoop() error {
 	var steps uint64
 	for m.ExitCode == nil {
-		if steps >= maxSteps {
+		if steps >= m.stepLimit {
 			return ErrStepLimit
 		}
 		steps++
@@ -88,12 +125,25 @@ func (m *Machine) Run(maxSteps uint64) error {
 		case cpu.Continue:
 		case cpu.Ecall:
 			m.handleSyscall()
+			if m.runErr != nil {
+				return m.runErr
+			}
 		case cpu.Ebreak:
 			code := 1
 			m.ExitCode = &code
 		}
 	}
 	return nil
+}
+
+// pidVal returns the current process id, initialising the process
+// state on first use: the initial process is pid 1.
+func (m *Machine) pidVal() uint64 {
+	if m.pid == 0 {
+		m.pid = 1
+		m.nextPid = 2
+	}
+	return m.pid
 }
 
 // SetBrk initialises the program break to the end of the loaded image.
@@ -131,8 +181,14 @@ const (
 // interpreter was loaded (base != 0), matching the kernel, which omits
 // AT_BASE for static images.
 func (m *Machine) SetupStack(argv []string, phdr, phnum, base, entry uint64) (uint64, error) {
+	return m.SetupStackEnv(argv, nil, phdr, phnum, base, entry)
+}
+
+// SetupStackEnv is SetupStack with an environment: the envp strings
+// follow argv on the stack, as execve arranges them.
+func (m *Machine) SetupStackEnv(argv, envp []string, phdr, phnum, base, entry uint64) (uint64, error) {
 	sp := m.Mem.Size()
-	// Argument strings, written top-down.
+	// Argument and environment strings, written top-down.
 	ptrs := make([]uint64, len(argv))
 	for i := len(argv) - 1; i >= 0; i-- {
 		sp -= uint64(len(argv[i]) + 1)
@@ -140,6 +196,14 @@ func (m *Machine) SetupStack(argv []string, phdr, phnum, base, entry uint64) (ui
 			return 0, err
 		}
 		ptrs[i] = sp
+	}
+	envPtrs := make([]uint64, len(envp))
+	for i := len(envp) - 1; i >= 0; i-- {
+		sp -= uint64(len(envp[i]) + 1)
+		if err := m.Mem.WriteBytes(sp, append([]byte(envp[i]), 0)); err != nil {
+			return 0, err
+		}
+		envPtrs[i] = sp
 	}
 	// 16 bytes for AT_RANDOM (deterministic; the guest only needs
 	// entropy-shaped bytes for its stack canary and allocator secret).
@@ -176,8 +240,8 @@ func (m *Machine) SetupStack(argv []string, phdr, phnum, base, entry uint64) (ui
 		{atRandom, randomAddr},
 		{atNull, 0},
 	}...)
-	words := 1 + len(argv) + 1 + 1 + 2*len(aux) // argc, argv+NULL, envp NULL, auxv
-	total := (uint64(words*8) + 15) &^ 15       // pad above the vector
+	words := 1 + len(argv) + 1 + len(envp) + 1 + 2*len(aux) // argc, argv+NULL, envp+NULL, auxv
+	total := (uint64(words*8) + 15) &^ 15                   // pad above the vector
 	sp = (sp &^ 0xf) - total
 	w := func(i int, v uint64) error {
 		return m.Mem.WriteUint64(sp+uint64(i*8), v)
@@ -201,7 +265,12 @@ func (m *Machine) SetupStack(argv []string, phdr, phnum, base, entry uint64) (ui
 	if err := put(0); err != nil { // argv NULL terminator
 		return 0, err
 	}
-	if err := put(0); err != nil { // envp: empty, just the NULL terminator
+	for _, p := range envPtrs {
+		if err := put(p); err != nil {
+			return 0, err
+		}
+	}
+	if err := put(0); err != nil { // envp NULL terminator
 		return 0, err
 	}
 	for _, kv := range aux {
@@ -261,8 +330,29 @@ func (m *Machine) handleSyscall() {
 	a1 := m.CPU.Reg(11)
 	a2 := m.CPU.Reg(12)
 	a3 := m.CPU.Reg(13)
+	a4 := m.CPU.Reg(14)
 	var ret uint64
 	switch n {
+	case SysGetcwd:
+		ret = m.getcwd(a0, a1)
+	case SysChdir:
+		ret = m.chdir(a0)
+	case SysFchdir:
+		ret = m.fchdir(a0)
+	case SysPipe2:
+		ret = m.pipe2(a0, a1)
+	case SysClone:
+		ret = m.clone(a0, a1, a2, a3, a4)
+	case SysExecve:
+		ret = m.execve(a0, a1, a2)
+	case SysWait4:
+		ret = m.wait4(a0, a1, a2)
+	case SysGetpid, SysGettid:
+		ret = m.pidVal()
+	case SysGetuid, SysGeteuid, SysGetgid, SysGetegid:
+		ret = 1000 // the uid/gid the auxv already advertises
+	case SysFcntl:
+		ret = m.fcntl(a0, a1, a2)
 	case SysDup:
 		ret = m.dupFd(a0)
 	case SysDup3:
@@ -298,7 +388,7 @@ func (m *Machine) handleSyscall() {
 			ret = ebadf
 		}
 	case SysSetTidAddress:
-		ret = 1 // single-threaded: the tid is always 1
+		ret = m.pidVal() // single-threaded: the tid is the pid
 	case SysSetRobustList:
 		ret = 0 // accepted; there are no other threads to be robust for
 	case SysPrlimit64:
