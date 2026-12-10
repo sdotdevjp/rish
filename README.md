@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 8. What works:
+Day 9. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -57,6 +57,15 @@ Day 8. What works:
   can replace any of them (BusyBox gzip puts its input file on
   stdin that way). Guest paths are passed through to the host for
   now, like the interpreter lookup
+- A guest rootfs (`--root DIR`): the directory becomes the guest's
+  `/`. Every guest path — `openat`, `newfstatat`, `unlinkat`,
+  `chdir`, `execve` and the `PT_INTERP` lookup — goes through one
+  resolver that walks the path inside the root following symlinks
+  as the kernel does (an absolute target restarts at the guest
+  root, `..` at the guest root stays there), so no guest path can
+  name a host file outside the root. The guest working directory
+  is tracked as a guest path, separate from the host's. Without
+  `--root`, guest paths pass through to the host as before
 - A built-in guest program that prints `Hello, world!` through a raw
   `write` ecall, with no libc involved
 
@@ -76,10 +85,11 @@ $ go run ./cmd/rish hello-musl
 Hello, musl!
 ```
 
-A dynamically linked musl hello world runs too. Until there is a guest
-filesystem, the interpreter named by `PT_INTERP` is looked up on the
+A dynamically linked musl hello world runs too. Without a guest
+root, the interpreter named by `PT_INTERP` is looked up on the
 host: at the exact path, or next to the program under its base name
-(e.g. `./ld-musl-riscv64.so.1`).
+(e.g. `./ld-musl-riscv64.so.1`). With `--root`, it is looked up
+inside the root instead.
 
 ```console
 $ go run ./cmd/rish hello-dyn
@@ -147,13 +157,29 @@ $ echo $?
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
 
+An Alpine rootfs works too. With the riscv64 `alpine-minirootfs`
+tarball extracted to a directory, `--root` runs its dynamically
+linked BusyBox and its shell entirely inside the root — applets
+resolve through the root's symlinks (`/bin/sh` → `/bin/busybox`,
+`/etc/os-release` → `../usr/lib/os-release`), the interpreter is
+the root's own `/lib/ld-musl-riscv64.so.1`, and files the guest
+creates land inside the root:
+
+```console
+$ go run ./cmd/rish --root alpine /bin/sh -c 'cat /etc/os-release; pwd'
+NAME="Alpine Linux"
+…
+$ go run ./cmd/rish --root alpine /bin/sh -c 'cat /etc/passwd | wc -l'
+17
+```
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
 2. ~~Static musl hello world (more syscalls: `set_tid_address`, `set_robust_list`, …)~~
 3. ~~Dynamic linking (`PT_INTERP`)~~
 4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
-5. ~~BusyBox shell on musl~~, then an Alpine rootfs
+5. ~~BusyBox shell on musl, then an Alpine rootfs~~
 6. RVC (compressed instructions) and RV64M/A/F/D as programs demand them
 7. Signals, TTY, `poll`, sockets
 8. Front-ends: Web (Wasm) first, then Android and iOS
