@@ -101,11 +101,15 @@ type pipeState struct {
 // refer to.
 type fileDesc struct {
 	kind descKind
-	name string     // descStdin/descOutput: label fstat reports
-	file *os.File   // descFile only
-	refs int        // descriptors referring to this description
-	pos  uint64     // descStdin only: read offset into Machine.Stdin
-	pipe *pipeState // descPipeRead/descPipeWrite only
+	name string   // descStdin/descOutput: label fstat reports
+	file *os.File // descFile only
+	// guestPath is the resolved guest-absolute path this
+	// description was opened at (root mode only); a directory
+	// descriptor's relative opens and fchdir resolve against it.
+	guestPath string
+	refs      int        // descriptors referring to this description
+	pos       uint64     // descStdin only: read offset into Machine.Stdin
+	pipe      *pipeState // descPipeRead/descPipeWrite only
 
 	// Directory snapshot for getdents64, taken lazily on the first
 	// call: the entries in host order, with "." and ".." first, as
@@ -145,11 +149,11 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 	if err != nil {
 		return efault
 	}
-	if dirfd != atFDCWD && (len(path) == 0 || path[0] != '/') {
-		// Relative opens against a directory descriptor are not
-		// supported yet.
-		return ebadf
+	hostPath, resolved, ret := m.translatePath(dirfd, path, flags&oNoFollow == 0)
+	if ret != 0 {
+		return ret
 	}
+	path = hostPath
 	var osFlags int
 	switch flags & 0x3 {
 	case 0:
@@ -188,7 +192,7 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 	for m.fds[fd] != nil {
 		fd++
 	}
-	m.fds[fd] = &fileDesc{kind: descFile, file: f, refs: 1}
+	m.fds[fd] = &fileDesc{kind: descFile, file: f, refs: 1, guestPath: resolved}
 	return fd
 }
 
@@ -310,9 +314,11 @@ func (m *Machine) unlinkat(dirfd, pathAddr, flags uint64) uint64 {
 	if err != nil {
 		return efault
 	}
-	if dirfd != atFDCWD && (len(path) == 0 || path[0] != '/') {
-		return ebadf
+	hostPath, _, ret := m.translatePath(dirfd, path, false)
+	if ret != 0 {
+		return ret
 	}
+	path = hostPath
 	if flags&atRemovedir != 0 {
 		err = syscall.Rmdir(path)
 	} else {
@@ -811,9 +817,11 @@ func (m *Machine) newfstatat(dirfd, pathAddr, bufAddr, flags uint64) uint64 {
 	if path == "" && flags&atEmptyPath != 0 {
 		return m.fstat(dirfd, bufAddr)
 	}
-	if dirfd != atFDCWD && (len(path) == 0 || path[0] != '/') {
-		return ebadf
+	hostPath, _, ret := m.translatePath(dirfd, path, flags&atSymlinkNoFollow == 0)
+	if ret != 0 {
+		return ret
 	}
+	path = hostPath
 	var info os.FileInfo
 	if flags&atSymlinkNoFollow != 0 {
 		info, err = os.Lstat(path)

@@ -33,10 +33,18 @@ func main() {
 }
 
 // readInterp resolves a PT_INTERP path to the interpreter's bytes.
-// Until rish has a guest filesystem, the interpreter is looked up on
-// the host: first at the exact path, then next to the program under
-// the path's base name (e.g. ./ld-musl-riscv64.so.1).
-func readInterp(interp, progPath string) ([]byte, error) {
+// With a guest root (--root), the interpreter path resolves inside
+// the root. Otherwise it is looked up on the host: first at the
+// exact path, then next to the program under the path's base name
+// (e.g. ./ld-musl-riscv64.so.1).
+func readInterp(m *machine.Machine, interp, progPath string) ([]byte, error) {
+	if m.Root != "" {
+		host, err := m.HostPath(interp)
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(host)
+	}
 	if b, err := os.ReadFile(interp); err == nil {
 		return b, nil
 	}
@@ -50,6 +58,19 @@ func readInterp(interp, progPath string) ([]byte, error) {
 func run() int {
 	m := machine.New(memSize, machine.CodeAddr)
 	m.Trace = os.Getenv("RISH_TRACE") != ""
+	// --root DIR runs the program inside a guest rootfs: the
+	// program argument is then a guest path (e.g. /bin/sh) and
+	// every guest path resolves under DIR.
+	args := os.Args[1:]
+	if len(args) >= 2 && args[0] == "--root" {
+		root, err := filepath.Abs(args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rish: --root: %v\n", err)
+			return 1
+		}
+		m.Root = root
+		args = args[2:]
+	}
 	// Feed piped or redirected host stdin to the guest's fd 0. A
 	// terminal is left alone so an interactive run never blocks
 	// waiting for input the guest cannot use yet.
@@ -58,10 +79,19 @@ func run() int {
 			m.Stdin = b
 		}
 	}
-	if len(os.Args) > 1 {
-		path := os.Args[1]
-		m.SelfPath = path
-		bytes, err := os.ReadFile(path)
+	if len(args) > 0 {
+		path := args[0]
+		hostPath := path
+		if m.Root != "" {
+			resolved, err := m.HostPath(path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "rish: cannot read %s: %v\n", path, err)
+				return 1
+			}
+			hostPath = resolved
+		}
+		m.SelfPath = hostPath
+		bytes, err := os.ReadFile(hostPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rish: cannot read %s: %v\n", path, err)
 			return 1
@@ -78,7 +108,7 @@ func run() int {
 			// and start execution there, like the kernel. The auxv
 			// still describes the main executable; AT_BASE points at
 			// the interpreter.
-			interpBytes, err := readInterp(info.Interp, path)
+			interpBytes, err := readInterp(m, info.Interp, hostPath)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "rish: %s: %v\n", path, err)
 				return 1
@@ -94,7 +124,7 @@ func run() int {
 		m.CPU.PC = entry
 		m.SetBrk(info.Brk)
 		// The Linux initial stack: argc, argv, envp, auxv.
-		sp, err := m.SetupStack(os.Args[1:], info.Phdr, info.Phnum, base, info.Entry)
+		sp, err := m.SetupStack(args, info.Phdr, info.Phnum, base, info.Entry)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rish: %v\n", err)
 			return 1

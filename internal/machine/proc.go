@@ -60,14 +60,31 @@ const cloneSupported = cloneVM | cloneFS | cloneFiles | cloneSighand |
 	cloneVFork | cloneSetTLS | cloneParentSettid | cloneChildCleartid |
 	cloneChildSettid
 
-// chdir changes the host working directory: the guest filesystem
-// is the host filesystem, so the guest's cwd is the host's.
+// chdir changes the working directory. In root mode it records
+// the resolved guest path and never touches the host's cwd;
+// otherwise the guest filesystem is the host filesystem, so the
+// guest's cwd is the host's.
 func (m *Machine) chdir(pathAddr uint64) uint64 {
 	path, err := m.readGuestString(pathAddr)
 	if err != nil {
 		return efault
 	}
-	if err := os.Chdir(path); err != nil {
+	hostPath, resolved, ret := m.translatePath(atFDCWD, path, true)
+	if ret != 0 {
+		return ret
+	}
+	info, err := os.Stat(hostPath)
+	if err != nil {
+		return errnoRet(err)
+	}
+	if !info.IsDir() {
+		return enotdir
+	}
+	if m.Root != "" {
+		m.cwd = resolved
+		return 0
+	}
+	if err := os.Chdir(hostPath); err != nil {
 		return errnoRet(err)
 	}
 	return 0
@@ -82,18 +99,29 @@ func (m *Machine) fchdir(fd uint64) uint64 {
 	if d.kind != descFile {
 		return enotdir
 	}
+	if m.Root != "" {
+		if d.guestPath == "" {
+			return ebadf
+		}
+		m.cwd = d.guestPath
+		return 0
+	}
 	if err := os.Chdir(d.file.Name()); err != nil {
 		return errnoRet(err)
 	}
 	return 0
 }
 
-// getcwd copies the host working directory into the guest buffer,
-// as the guest filesystem is the host filesystem.
+// getcwd copies the working directory into the guest buffer: the
+// guest path in root mode, the host working directory otherwise.
 func (m *Machine) getcwd(buf, size uint64) uint64 {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return eio
+	cwd := m.guestCwdPath()
+	var err error
+	if m.Root == "" {
+		cwd, err = os.Getwd()
+		if err != nil {
+			return eio
+		}
 	}
 	if uint64(len(cwd)+1) > size {
 		return erange
@@ -132,6 +160,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	savedFds := m.fds
 	savedBrk, savedBrkBase, savedMmap := m.brk, m.brkBase, m.mmapNext
 	savedPid, savedChildren := m.pid, m.liveChildren
+	savedCwd := m.cwd
 
 	// The child's descriptor table is a copy of the parent's whose
 	// entries refer to the same descriptions, as after a real fork.
@@ -189,6 +218,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	m.fds = savedFds
 	m.brk, m.brkBase, m.mmapNext = savedBrk, savedBrkBase, savedMmap
 	m.pid = savedPid
+	m.cwd = savedCwd
 	m.liveChildren = savedChildren + 1
 	m.ExitCode = nil
 	if childErr == ErrStepLimit {
@@ -278,6 +308,23 @@ func (m *Machine) resolveExec(path string) (string, []byte, uint64) {
 	if hostPath == "/proc/self/exe" && m.SelfPath != "" {
 		hostPath = m.SelfPath
 	}
+	if m.Root != "" && hostPath != m.SelfPath {
+		// Root mode: the guest path resolves inside the root,
+		// following symlinks (Alpine's /bin/sh -> /bin/busybox,
+		// /usr/bin/* -> /bin/busybox), with no host fallback.
+		host, _, ret := m.translatePath(atFDCWD, path, true)
+		if ret != 0 {
+			return "", nil, ret
+		}
+		data, err := os.ReadFile(host)
+		if err != nil {
+			return "", nil, errnoRet(err)
+		}
+		if !isRISCVELF(data) {
+			return "", nil, enoexec
+		}
+		return host, data, 0
+	}
 	data, err := os.ReadFile(hostPath)
 	if err == nil && isRISCVELF(data) {
 		return hostPath, data, 0
@@ -297,6 +344,13 @@ func (m *Machine) resolveExec(path string) (string, []byte, uint64) {
 // the CLI resolves the initial program's: at the exact path, or
 // next to the executed program under its base name.
 func (m *Machine) readExecInterp(interp, progHostPath string) ([]byte, error) {
+	if m.Root != "" {
+		host, err := m.HostPath(interp)
+		if err != nil {
+			return nil, err
+		}
+		return os.ReadFile(host)
+	}
 	if b, err := os.ReadFile(interp); err == nil {
 		return b, nil
 	}

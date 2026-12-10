@@ -81,6 +81,11 @@ type Machine struct {
 	// re-executes its own binary for applets whose links live in a
 	// guest rootfs rish does not have yet.
 	SelfPath string
+	// Root is the host directory that acts as the guest's "/"
+	// (an Alpine rootfs, say). Empty means no root: guest paths
+	// pass through to the host filesystem.
+	Root     string
+	cwd      string // guest working directory (root mode only); "" means "/"
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
