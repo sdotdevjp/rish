@@ -240,7 +240,7 @@ func (m *Machine) SetupStackEnv(argv, envp []string, phdr, phnum, base, entry ui
 		{atEUID, 1000},
 		{atGID, 1000},
 		{atEGID, 1000},
-		{atHwcap, 1<<0 | 1<<8 | 1<<12 | 1<<2}, // A, I, M, C
+		{atHwcap, 1<<0 | 1<<8 | 1<<12 | 1<<2 | 1<<3 | 1<<5}, // A, I, M, C, D, F
 		{atSecure, 0},
 		{atRandom, randomAddr},
 		{atNull, 0},

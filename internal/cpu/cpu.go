@@ -3,11 +3,9 @@
 // compressed instructions, executed one instruction at a time.
 //
 // Reference: The RISC-V Instruction Set Manual, Volume I: Unprivileged
-// ISA (RV32I/RV64I including the widening rules, RV64M, RV64A, and the
-// C extension's compressed instruction formats). Of the F/D
-// extensions only the load/store instructions exist so far — enough
-// for setjmp/longjmp to save the callee-saved FP registers, which is
-// what current guests use them for; FP arithmetic is not implemented.
+// ISA (RV32I/RV64I including the widening rules, RV64M, RV64A, the
+// C extension's compressed instruction formats, and the F/D
+// floating-point extensions, implemented in fp.go).
 package cpu
 
 import (
@@ -35,6 +33,13 @@ type CPU struct {
 	Regs  [32]uint64 // x0 is hardwired to zero: writes to it are discarded.
 	FRegs [32]uint64
 	PC    uint64
+	// The fcsr fields, kept separately as the frm and fflags CSRs
+	// present them. Execution never sets FFlags (the accrued
+	// exception flags are not tracked); guests can still write both
+	// through the CSR instructions, and FRM steers conversions that
+	// use the dynamic rounding mode.
+	FRM    uint32
+	FFlags uint32
 	// LR/SC reservation. There is one hart, so a reservation is just
 	// the address of the last LR that no SC has consumed yet.
 	reservAddr  uint64
@@ -455,15 +460,29 @@ func (c *CPU) Step(mem *memory.Memory) (StepKind, error) {
 		if err != nil {
 			return Continue, err
 		}
+	case 0x53: // OP-FP (RV64F/RV64D arithmetic, conversions, compares)
+		if err := c.stepFP(insn, rd, funct3, rs1, rs2, funct7); err != nil {
+			return Continue, err
+		}
+	case 0x43, 0x47, 0x4b, 0x4f: // FMADD / FMSUB / FNMSUB / FNMADD
+		if err := c.stepFMA(insn); err != nil {
+			return Continue, err
+		}
 	case 0x0f: // FENCE / FENCE.I: no-ops in a single-hart interpreter
-	case 0x73: // SYSTEM
-		switch insn >> 20 {
-		case 0:
-			result = Ecall
-		case 1:
-			result = Ebreak
-		default:
-			return Continue, illegal(c.PC, insn)
+	case 0x73: // SYSTEM: ECALL/EBREAK, and CSR access to fcsr/frm/fflags
+		if funct3 == 0 {
+			switch insn >> 20 {
+			case 0:
+				result = Ecall
+			case 1:
+				result = Ebreak
+			default:
+				return Continue, illegal(c.PC, insn)
+			}
+			break
+		}
+		if err := c.stepCSR(insn, rd, funct3, rs1); err != nil {
+			return Continue, err
 		}
 	default:
 		return Continue, illegal(c.PC, insn)
