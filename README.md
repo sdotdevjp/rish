@@ -13,17 +13,27 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 9. What works:
+Day 10. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
   OP-32), the RV64M multiply/divide extension, the RV64A atomic
   extension (LR/SC and the AMO read-modify-write instructions), and RVC
   compressed instructions
-- An FP register file with the F/D load/store instructions (FLW / FLD /
-  FSW / FSD and the compressed C.FLD / C.FSD / C.FLDSP / C.FSDSP) —
-  enough for `setjmp` / `longjmp` to save FP registers; FP arithmetic
-  is not implemented yet
+- The full RV64F/RV64D floating-point extensions: loads and stores
+  (FLW / FLD / FSW / FSD and the compressed C.FLD / C.FSD / C.FLDSP /
+  C.FSDSP), arithmetic (FADD / FSUB / FMUL / FDIV / FSQRT and the
+  fused FMADD / FMSUB / FNMSUB / FNMADD), FSGNJ sign injection,
+  FMIN / FMAX, comparisons (FEQ / FLT / FLE), FCLASS, FMV between the
+  integer and FP register files, and FCVT in every direction (S ↔ D,
+  and to / from W / WU / L / LU) with the instruction's rounding mode
+  honoured for conversions. Single-precision results are NaN-boxed,
+  an improperly boxed single-precision operand reads as the canonical
+  NaN, and NaN results are the canonical NaN, as the spec requires.
+  The `fflags` / `frm` / `fcsr` CSRs exist — musl's fenv reads and
+  writes them, and `frm` steers conversions that use the dynamic
+  rounding mode — but arithmetic itself always rounds to
+  nearest-even and execution never sets the accrued exception flags
 - Flat guest memory with checked load/store at every width
 - ELF64 loader for little-endian RISC-V, including `PT_INTERP`: the
   interpreter is loaded at its own bias and started first, with the
@@ -173,6 +183,17 @@ $ go run ./cmd/rish --root alpine /bin/sh -c 'cat /etc/passwd | wc -l'
 17
 ```
 
+Floating point works too: a musl program doing `double` and `float`
+arithmetic and printing with `%f` runs, and so does BusyBox `awk`:
+
+```console
+$ go run ./cmd/rish fp-musl
+d: 4.75 2.25 4.38 2.80
+f: 1.25 5.00
+$ go run ./cmd/rish busybox awk 'BEGIN{print 3.5+1.25, 10/3, sqrt(2.25)}'
+4.75 3.33333 1.5
+```
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
@@ -180,7 +201,7 @@ $ go run ./cmd/rish --root alpine /bin/sh -c 'cat /etc/passwd | wc -l'
 3. ~~Dynamic linking (`PT_INTERP`)~~
 4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
 5. ~~BusyBox shell on musl, then an Alpine rootfs~~
-6. RVC (compressed instructions) and RV64M/A/F/D as programs demand them
+6. ~~RVC (compressed instructions) and RV64M/A/F/D as programs demand them~~
 7. Signals, TTY, `poll`, sockets
 8. Front-ends: Web (Wasm) first, then Android and iOS
 9. Speed, last: threaded code or a JIT, once a shell runs
