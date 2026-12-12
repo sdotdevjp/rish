@@ -31,6 +31,7 @@ const (
 	SysWrite         = 64
 	SysReadv         = 65
 	SysWritev        = 66
+	SysPpoll         = 73
 	SysNewfstatat    = 79
 	SysFstat         = 80
 	SysExit          = 93
@@ -380,6 +381,8 @@ func (m *Machine) handleSyscall() {
 		ret = m.writevFd(a0, a1, a2)
 	case SysReadv:
 		ret = m.readvFd(a0, a1, a2)
+	case SysPpoll:
+		ret = m.ppoll(a0, a1, a2)
 	case SysNewfstatat:
 		ret = m.newfstatat(a0, a1, a2, a3)
 	case SysFstat:
