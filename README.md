@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 10. What works:
+Day 11. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -47,6 +47,15 @@ Day 10. What works:
   (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
   `getpid` and the other id syscalls; anything else returns `-ENOSYS`
+- `ppoll` (syscall 73 — RISC-V Linux has no legacy `poll`; musl's
+  `poll()` is built on `ppoll`): readiness for the stdin buffer
+  (readable, at EOF as well), the captured output (writable), host
+  files (always ready, as on Linux) and pipes (`POLLIN` with data,
+  `POLLHUP` once the writers are gone, `POLLERR` on a write end
+  with no readers, `POLLNVAL` for a descriptor that is not open).
+  It never blocks: execution is sequential, so a descriptor that is
+  not ready now cannot become ready by waiting, and `ppoll` returns
+  0 at once as if the timeout had expired
 - Processes: `clone`, `execve` and `wait4`. There is only ever one
   running process: a forked child runs to completion inside the
   `clone` syscall, on a copy of the parent's memory and a descriptor
@@ -192,6 +201,18 @@ d: 4.75 2.25 4.38 2.80
 f: 1.25 5.00
 $ go run ./cmd/rish busybox awk 'BEGIN{print 3.5+1.25, 10/3, sqrt(2.25)}'
 4.75 3.33333 1.5
+```
+
+`poll` works too, through `ppoll` — a musl program polling stdin,
+stdout, a bad descriptor and both ends of a pipe:
+
+```console
+$ go run ./cmd/rish poll-musl
+n=3 in=1 out=1 bad=1
+empty=0
+filled=1 rev=1
+hup=1 in=1
+inf=1
 ```
 
 ## Roadmap
