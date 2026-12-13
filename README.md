@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 11. What works:
+Day 12. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -56,6 +56,20 @@ Day 11. What works:
   It never blocks: execution is sequential, so a descriptor that is
   not ready now cannot become ready by waiting, and `ppoll` returns
   0 at once as if the timeout had expired
+- Signals: `kill`, `tkill`, `tgkill`, `rt_sigaction`,
+  `rt_sigprocmask`, `rt_sigpending` and `rt_sigreturn`. Delivery is
+  synchronous — the process only ever signals itself — and follows
+  the kernel's `rt_sigframe`: the interrupted registers, FP state
+  and signal mask are saved on the guest stack, the handler runs
+  with `a0`/`a1`/`a2` set to the signal, a `siginfo_t` and a
+  `ucontext_t`, and `ra` points at a two-instruction `rt_sigreturn`
+  trampoline at the end of the frame (rish has no VDSO). Blocked
+  signals pend and are delivered on unblock; default dispositions
+  follow the kernel (SIGCHLD/SIGURG/SIGWINCH ignored, the stop
+  signals treated as ignored since a stopped process could never
+  be continued here, the rest terminating), a signal death is
+  reported to a parent's `wait4` as the killing signal, and
+  SIGKILL/SIGSTOP can be neither caught, blocked nor ignored
 - Processes: `clone`, `execve` and `wait4`. There is only ever one
   running process: a forked child runs to completion inside the
   `clone` syscall, on a copy of the parent's memory and a descriptor
@@ -223,7 +237,7 @@ inf=1
 4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
 5. ~~BusyBox shell on musl, then an Alpine rootfs~~
 6. ~~RVC (compressed instructions) and RV64M/A/F/D as programs demand them~~
-7. Signals, TTY, `poll`, sockets
+7. ~~Signals~~, TTY, ~~`poll`~~, sockets
 8. Front-ends: Web (Wasm) first, then Android and iOS
 9. Speed, last: threaded code or a JIT, once a shell runs
 
