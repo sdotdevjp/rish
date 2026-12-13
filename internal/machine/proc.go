@@ -161,6 +161,8 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	savedBrk, savedBrkBase, savedMmap := m.brk, m.brkBase, m.mmapNext
 	savedPid, savedChildren := m.pid, m.liveChildren
 	savedCwd := m.cwd
+	savedSigMask, savedExitSig := m.sigMask, m.exitSig
+	savedSigPending, savedPendingFrom := m.sigPending, m.sigPendingFrom
 
 	// The child's descriptor table is a copy of the parent's whose
 	// entries refer to the same descriptions, as after a real fork.
@@ -172,6 +174,9 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 
 	m.nextPid++
 	m.pid = childPid
+	m.sigPending = 0 // pending signals are not inherited by a child
+	m.sigPendingFrom = [65]pendingInfo{}
+	m.exitSig = 0
 	m.fds = childFds
 	m.liveChildren = 0
 	m.ExitCode = nil
@@ -194,6 +199,8 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	// the high byte, or the killing signal in the low seven bits.
 	var status uint64
 	switch {
+	case m.exitSig != 0:
+		status = uint64(m.exitSig & 0x7f) // killed by this signal
 	case m.ExitCode != nil:
 		status = uint64(*m.ExitCode&0xff) << 8
 	case childErr != nil:
@@ -219,6 +226,8 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	m.brk, m.brkBase, m.mmapNext = savedBrk, savedBrkBase, savedMmap
 	m.pid = savedPid
 	m.cwd = savedCwd
+	m.sigMask, m.exitSig = savedSigMask, savedExitSig
+	m.sigPending, m.sigPendingFrom = savedSigPending, savedPendingFrom
 	m.liveChildren = savedChildren + 1
 	m.ExitCode = nil
 	if childErr == ErrStepLimit {
@@ -409,6 +418,17 @@ func (m *Machine) execve(pathAddr, argvAddr, envpAddr uint64) uint64 {
 	if err != nil {
 		return efault
 	}
+	// execve resets caught handlers to SIG_DFL; ignored
+	// dispositions and the blocked mask survive, pending
+	// signals are flushed.
+	for sig, a := range m.sigActions {
+		if a.handler != sigIgn {
+			m.sigActions[sig] = sigAction{}
+		}
+	}
+	m.sigPending = 0
+	m.sigPendingFrom = [65]pendingInfo{}
+	m.exitSig = 0
 	m.Mem = mem
 	m.CPU = cpu.New(entry)
 	m.CPU.SetReg(2, sp)

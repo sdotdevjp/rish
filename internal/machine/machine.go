@@ -95,6 +95,16 @@ type Machine struct {
 	// Process state for clone/wait4. There is only ever one running
 	// process: a forked child runs to completion inside the clone
 	// syscall (see proc.go), leaving a zombie its parent reaps.
+	// Signal state (see signal.go): dispositions, the blocked
+	// mask and blocked-but-pending signals. exitSig records the
+	// signal that killed the process, for wait4's status.
+	sigActions     [65]sigAction
+	sigMask        uint64
+	sigPending     uint64
+	sigPendingFrom [65]pendingInfo
+	sigDelivered   bool // a signal handler was entered; a0 is already set
+	exitSig        int
+
 	pid          uint64
 	nextPid      uint64
 	liveChildren int // forked children not yet reaped by wait4
@@ -337,8 +347,23 @@ func (m *Machine) handleSyscall() {
 	a2 := m.CPU.Reg(12)
 	a3 := m.CPU.Reg(13)
 	a4 := m.CPU.Reg(14)
+	m.sigDelivered = false
 	var ret uint64
 	switch n {
+	case SysKill:
+		ret = m.kill(int64(a0), int(a1))
+	case SysTkill:
+		ret = m.tgkill(int64(m.pidVal()), int64(a0), int(a1))
+	case SysTgkill:
+		ret = m.tgkill(int64(a0), int64(a1), int(a2))
+	case SysRtSigaction:
+		ret = m.rtSigaction(int(a0), a1, a2, a3)
+	case SysRtSigprocmask:
+		ret = m.rtSigprocmask(a0, a1, a2, a3)
+	case SysRtSigpending:
+		ret = m.rtSigpending(a0)
+	case SysRtSigreturn:
+		ret = m.rtSigreturn()
 	case SysGetcwd:
 		ret = m.getcwd(a0, a1)
 	case SysChdir:
@@ -421,5 +446,7 @@ func (m *Machine) handleSyscall() {
 	default:
 		ret = enosys
 	}
-	m.CPU.SetReg(10, ret)
+	if !m.sigDelivered {
+		m.CPU.SetReg(10, ret)
+	}
 }

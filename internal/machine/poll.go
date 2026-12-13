@@ -3,9 +3,10 @@ package machine
 // ppoll (asm-generic syscall 73) is the only poll-style syscall on
 // RISC-V Linux: the asm-generic table has no legacy poll entry, and
 // musl's poll() is a thin wrapper over ppoll with a null signal mask.
-// pselect6 and the signal mask itself belong to the signal work that
-// follows; the mask argument is accepted and ignored, since no
-// signals are delivered yet.
+// The mask argument is accepted and ignored: ppoll never waits here
+// (see below), so the temporary mask a blocking ppoll would install
+// has no observable effect, and pending signals are delivered at
+// rt_sigprocmask / rt_sigreturn instead.
 //
 // Readiness follows Linux for the descriptor kinds rish has. The one
 // deliberate divergence is the wait itself: execution is sequential —
