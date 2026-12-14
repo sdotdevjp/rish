@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 12. What works:
+Day 13. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -70,6 +70,21 @@ Day 12. What works:
   be continued here, the rest terminating), a signal death is
   reported to a parent's `wait4` as the killing signal, and
   SIGKILL/SIGSTOP can be neither caught, blocked nor ignored
+- A virtual terminal, opt-in only (`Machine.Terminal`, the CLI's
+  `--tty`): fds 0, 1 and 2 become one terminal device sharing a
+  termios and a window size, and the `ioctl` requests `TCGETS`,
+  `TCSETS`, `TCSETSW`, `TCSETSF`, `TIOCGWINSZ` and `TIOCSWINSZ`
+  succeed on them, with the kernel's standard termios
+  (`tty_std_termios`) and an 80x24 window as the defaults.
+  `TCSETSF` also discards unread stdin, the flush it names. It is
+  off by default on purpose: the stdin buffer and the captured
+  output are not a terminal, every terminal ioctl on them returns
+  `ENOTTY`, and musl's `isatty` — a `TIOCGWINSZ` probe — correctly
+  answers 0; claiming otherwise would flip buffer-fed programs
+  into interactive behaviour the buffer cannot serve. Host files
+  and pipes are never a tty either. There is no line discipline
+  behind the state yet: no echo, editing or output post-processing,
+  and no job control — `tcsetattr` records the attributes
 - Processes: `clone`, `execve` and `wait4`. There is only ever one
   running process: a forked child runs to completion inside the
   `clone` syscall, on a copy of the parent's memory and a descriptor
@@ -229,6 +244,19 @@ hup=1 in=1
 inf=1
 ```
 
+A terminal appears only when the caller asks for one — the same
+musl program under `--tty`, and without it:
+
+```console
+$ go run ./cmd/rish --tty tty-musl
+isatty in=1 out=1 err=1
+tcgetattr=ok canon=1 echo=1 isig=1 icrnl=1 opost=1
+winsz row=24 col=80
+$ go run ./cmd/rish tty-musl
+isatty in=0 out=0 err=0
+tcgetattr=err
+```
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
@@ -237,7 +265,7 @@ inf=1
 4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
 5. ~~BusyBox shell on musl, then an Alpine rootfs~~
 6. ~~RVC (compressed instructions) and RV64M/A/F/D as programs demand them~~
-7. ~~Signals~~, TTY, ~~`poll`~~, sockets
+7. ~~Signals~~, ~~TTY~~, ~~`poll`~~, sockets
 8. Front-ends: Web (Wasm) first, then Android and iOS
 9. Speed, last: threaded code or a JIT, once a shell runs
 
