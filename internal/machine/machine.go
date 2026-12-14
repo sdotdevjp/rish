@@ -85,7 +85,13 @@ type Machine struct {
 	// Root is the host directory that acts as the guest's "/"
 	// (an Alpine rootfs, say). Empty means no root: guest paths
 	// pass through to the host filesystem.
-	Root     string
+	Root string
+	// Terminal, when set, makes fds 0, 1 and 2 a virtual
+	// terminal for the tty ioctls (see tty.go). It is off by
+	// default: the stdin buffer and captured output are not a
+	// terminal, and guests must not be told they are.
+	Terminal bool
+	ttyState *ttyState
 	cwd      string // guest working directory (root mode only); "" means "/"
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
@@ -413,13 +419,7 @@ func (m *Machine) handleSyscall() {
 	case SysFstat:
 		ret = m.fstat(a0, a1)
 	case SysIoctl:
-		// No terminal exists yet; musl probes stdout with TIOCGWINSZ
-		// and treats ENOTTY as "not a tty", which is all it needs.
-		if m.desc(a0) != nil {
-			ret = enotty
-		} else {
-			ret = ebadf
-		}
+		ret = m.ioctl(a0, a1, a2)
 	case SysSetTidAddress:
 		ret = m.pidVal() // single-threaded: the tid is the pid
 	case SysSetRobustList:

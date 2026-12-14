@@ -60,16 +60,28 @@ func run() int {
 	m.Trace = os.Getenv("RISH_TRACE") != ""
 	// --root DIR runs the program inside a guest rootfs: the
 	// program argument is then a guest path (e.g. /bin/sh) and
-	// every guest path resolves under DIR.
+	// every guest path resolves under DIR. --tty makes the
+	// standard descriptors a virtual terminal (see machine's
+	// tty.go): it is an explicit claim by the caller that the
+	// guest should see a terminal, so it is never the default.
 	args := os.Args[1:]
-	if len(args) >= 2 && args[0] == "--root" {
-		root, err := filepath.Abs(args[1])
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "rish: --root: %v\n", err)
-			return 1
+	for len(args) > 0 {
+		if len(args) >= 2 && args[0] == "--root" {
+			root, err := filepath.Abs(args[1])
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "rish: --root: %v\n", err)
+				return 1
+			}
+			m.Root = root
+			args = args[2:]
+			continue
 		}
-		m.Root = root
-		args = args[2:]
+		if args[0] == "--tty" {
+			m.Terminal = true
+			args = args[1:]
+			continue
+		}
+		break
 	}
 	// Feed piped or redirected host stdin to the guest's fd 0. A
 	// terminal is left alone so an interactive run never blocks
