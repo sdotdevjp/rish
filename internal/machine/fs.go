@@ -83,6 +83,7 @@ const (
 	descFile
 	descPipeRead
 	descPipeWrite
+	descSocket
 )
 
 // pipeState is the shared buffer behind a pair of pipe descriptions.
@@ -107,9 +108,10 @@ type fileDesc struct {
 	// description was opened at (root mode only); a directory
 	// descriptor's relative opens and fchdir resolve against it.
 	guestPath string
-	refs      int        // descriptors referring to this description
-	pos       uint64     // descStdin only: read offset into Machine.Stdin
-	pipe      *pipeState // descPipeRead/descPipeWrite only
+	refs      int          // descriptors referring to this description
+	pos       uint64       // descStdin only: read offset into Machine.Stdin
+	pipe      *pipeState   // descPipeRead/descPipeWrite only
+	sock      *socketState // descSocket only
 
 	// Directory snapshot for getdents64, taken lazily on the first
 	// call: the entries in host order, with "." and ".." first, as
@@ -222,6 +224,9 @@ func (d *fileDesc) release() {
 	}
 	if d.kind == descFile && d.refs == 0 {
 		d.file.Close()
+	}
+	if d.kind == descSocket && d.refs == 0 {
+		syscall.Close(d.sock.fd)
 	}
 }
 
@@ -558,6 +563,29 @@ func (m *Machine) readFd(fd, buf, count uint64) uint64 {
 		p.data = p.data[n:]
 		return n
 	}
+	if d.kind == descSocket {
+		chunk := count
+		if chunk > 1<<20 {
+			chunk = 1 << 20
+		}
+		tmp := make([]byte, chunk)
+		for {
+			n, err := syscall.Read(d.sock.fd, tmp)
+			if err == syscall.EINTR {
+				continue
+			}
+			if n > 0 {
+				if werr := m.Mem.WriteBytes(buf, tmp[:n]); werr != nil {
+					return efault
+				}
+				return uint64(n)
+			}
+			if err != nil {
+				return errnoRet(err)
+			}
+			return 0
+		}
+	}
 	if d.kind == descStdin {
 		n := uint64(len(m.Stdin)) - d.pos
 		if count < n {
@@ -608,6 +636,24 @@ func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
 		}
 		d.pipe.data = append(d.pipe.data, tmp...)
 		return count
+	}
+	if d.kind == descSocket {
+		tmp := make([]byte, count)
+		if err := m.Mem.ReadBytes(buf, tmp); err != nil {
+			return efault
+		}
+		var total int
+		for total < len(tmp) {
+			n, err := syscall.Write(d.sock.fd, tmp[total:])
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil {
+				return errnoRet(err)
+			}
+			total += n
+		}
+		return uint64(total)
 	}
 	var total uint64
 	for total < count {
@@ -788,10 +834,23 @@ func (s pipeInfo) ModTime() time.Time { return time.Time{} }
 func (s pipeInfo) IsDir() bool        { return false }
 func (s pipeInfo) Sys() any           { return nil }
 
+// sockInfo is stdInfo for a socket: S_IFSOCK with no size.
+type sockInfo struct{ name string }
+
+func (s sockInfo) Name() string       { return s.name }
+func (s sockInfo) Size() int64        { return 0 }
+func (s sockInfo) Mode() os.FileMode  { return os.ModeSocket | 0o600 }
+func (s sockInfo) ModTime() time.Time { return time.Time{} }
+func (s sockInfo) IsDir() bool        { return false }
+func (s sockInfo) Sys() any           { return nil }
+
 func (m *Machine) fstat(fd, bufAddr uint64) uint64 {
 	d := m.desc(fd)
 	if d == nil {
 		return ebadf
+	}
+	if d.kind == descSocket {
+		return m.writeStat(bufAddr, sockInfo{d.name})
 	}
 	if d.pipe != nil {
 		return m.writeStat(bufAddr, pipeInfo{d.name})

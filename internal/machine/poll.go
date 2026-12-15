@@ -1,5 +1,7 @@
 package machine
 
+import "syscall"
+
 // ppoll (asm-generic syscall 73) is the only poll-style syscall on
 // RISC-V Linux: the asm-generic table has no legacy poll entry, and
 // musl's poll() is a thin wrapper over ppoll with a null signal mask.
@@ -57,8 +59,44 @@ func (d *fileDesc) pollMask() uint16 {
 			return pollErr | pollOut
 		}
 		return pollOut
+	case descSocket:
+		// Sockets are host sockets: ask the host kernel with a
+		// zero-timeout select. A listener with a queued
+		// connection reads as POLLIN, a stream socket with no
+		// readers left reads as POLLERR via the except set.
+		fd := d.sock.fd
+		rfds := &syscall.FdSet{}
+		wfds := &syscall.FdSet{}
+		efds := &syscall.FdSet{}
+		fdSet(rfds, fd)
+		fdSet(wfds, fd)
+		fdSet(efds, fd)
+		tv := syscall.Timeval{Sec: 0, Usec: 0}
+		n, err := syscall.Select(fd+1, rfds, wfds, efds, &tv)
+		if err != nil || n == 0 {
+			return 0
+		}
+		var r uint16
+		if fdIsSet(rfds, fd) {
+			r |= pollIn
+		}
+		if fdIsSet(wfds, fd) {
+			r |= pollOut
+		}
+		if fdIsSet(efds, fd) {
+			r |= pollErr
+		}
+		return r
 	}
 	return pollErr
+}
+
+func fdSet(s *syscall.FdSet, fd int) {
+	s.Bits[fd/64] |= 1 << (uint(fd) % 64)
+}
+
+func fdIsSet(s *syscall.FdSet, fd int) bool {
+	return s.Bits[fd/64]&(1<<(uint(fd)%64)) != 0
 }
 
 // ppoll serves syscall 73: ppoll(fds, nfds, timeout, sigmask, size).

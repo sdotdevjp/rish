@@ -414,6 +414,38 @@ func (m *Machine) handleSyscall() {
 		ret = m.readvFd(a0, a1, a2)
 	case SysPpoll:
 		ret = m.ppoll(a0, a1, a2)
+	case SysSocket:
+		ret = m.socket(a0, a1, a2)
+	case SysSocketpair:
+		ret = m.socketpair(a0, a1, a2, a3)
+	case SysBind:
+		ret = m.bind(a0, a1, a2)
+	case SysListen:
+		ret = m.listen(a0, a1)
+	case SysAccept:
+		ret = m.accept4(a0, a1, a2, 0)
+	case SysAccept4:
+		ret = m.accept4(a0, a1, a2, a3)
+	case SysConnect:
+		ret = m.connect(a0, a1, a2)
+	case SysGetsockname:
+		ret = m.sockname(a0, a1, a2, false)
+	case SysGetpeername:
+		ret = m.sockname(a0, a1, a2, true)
+	case SysSendto:
+		ret = m.sendto(a0, a1, a2, a3, a4, m.CPU.Reg(15))
+	case SysRecvfrom:
+		ret = m.recvfrom(a0, a1, a2, a3, a4, m.CPU.Reg(15))
+	case SysSetsockopt:
+		ret = m.setsockopt(a0, a1, a2, a3, a4)
+	case SysGetsockopt:
+		ret = m.getsockopt(a0, a1, a2, a3, a4)
+	case SysShutdown:
+		ret = m.shutdown(a0, a1)
+	case SysSendmsg:
+		ret = m.sendmsg(a0, a1, a2)
+	case SysRecvmsg:
+		ret = m.recvmsg(a0, a1, a2)
 	case SysNewfstatat:
 		ret = m.newfstatat(a0, a1, a2, a3)
 	case SysFstat:
