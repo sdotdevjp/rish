@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 13. What works:
+Day 14. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -85,6 +85,20 @@ Day 13. What works:
   and pipes are never a tty either. There is no line discipline
   behind the state yet: no echo, editing or output post-processing,
   and no job control — `tcsetattr` records the attributes
+- Sockets, host-backed: `socket`, `socketpair`, `bind`, `listen`,
+  `accept`, `accept4`, `connect`, `getsockname`, `getpeername`,
+  `sendto`, `recvfrom`, `sendmsg`, `recvmsg` (no control data),
+  `setsockopt`, `getsockopt` and `shutdown` over real host sockets
+  (`AF_INET`, `AF_INET6`, `AF_UNIX`), so the host kernel provides
+  the protocol semantics — including completing a TCP handshake
+  into a listener's backlog before `accept`, which is what lets a
+  single guest process run both ends of a loopback connection
+  while rish executes one process at a time. `read` / `write` /
+  `readv` / `writev` work on sockets, `fstat` reports `S_IFSOCK`,
+  `ppoll` readiness comes from the host kernel, and a unix socket
+  path inside a guest root resolves inside the root. Blocking is
+  the host's: a receive with nothing behind it waits on the host
+  socket, as a guest thread would
 - Processes: `clone`, `execve` and `wait4`. There is only ever one
   running process: a forked child runs to completion inside the
   `clone` syscall, on a copy of the parent's memory and a descriptor
@@ -257,6 +271,19 @@ isatty in=0 out=0 err=0
 tcgetattr=err
 ```
 
+Sockets work too — a musl program that runs a TCP loopback
+connection inside one process (server and client), a socketpair,
+and datagrams over a unix socket:
+
+```console
+$ go run ./cmd/rish sock-musl
+port=52285
+server got: ping
+client got: pong
+pair got: ab
+dgram got: hello from /tmp/rish-tx.sock
+```
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
@@ -265,7 +292,7 @@ tcgetattr=err
 4. A filesystem, then BusyBox: ~~`cat`~~ → ~~`wc`~~ → ~~`gzip`~~ → ~~`ls`~~
 5. ~~BusyBox shell on musl, then an Alpine rootfs~~
 6. ~~RVC (compressed instructions) and RV64M/A/F/D as programs demand them~~
-7. ~~Signals~~, ~~TTY~~, ~~`poll`~~, sockets
+7. ~~Signals~~, ~~TTY~~, ~~`poll`~~, ~~sockets~~
 8. Front-ends: Web (Wasm) first, then Android and iOS
 9. Speed, last: threaded code or a JIT, once a shell runs
 
