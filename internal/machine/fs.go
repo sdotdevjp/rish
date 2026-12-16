@@ -183,7 +183,13 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 		osFlags |= syscall.O_DIRECTORY
 	}
 	if flags&oNoFollow != 0 {
-		osFlags |= syscall.O_NOFOLLOW
+		if hostNoFollow == 0 {
+			// The host has no O_NOFOLLOW (WebAssembly): refuse
+			// rather than silently follow a symlink the guest
+			// asked not to follow.
+			return enosys
+		}
+		osFlags |= hostNoFollow
 	}
 	f, err := os.OpenFile(path, osFlags, os.FileMode(mode&0o7777))
 	if err != nil {
