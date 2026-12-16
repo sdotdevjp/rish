@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rish — RISC-V Linux sandbox in the browser</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2em auto; max-width: 44em; padding: 0 1em; }
+  pre { background: #111; color: #eee; padding: 1em; min-height: 6em; white-space: pre-wrap; }
+  button, input { font-size: 1em; margin: 0.25em 0; }
+</style>
+</head>
+<body>
+<h1>rish</h1>
+<p>A Linux user-mode sandbox for RISC-V, running entirely in this page
+through WebAssembly. The built-in hello world needs no files; a
+statically linked RISC-V ELF (for example a static musl binary) can be
+picked from disk and run here too. Dynamically linked programs are not
+supported in the browser yet.</p>
+
+<button id="hello">Run hello world</button>
+<br>
+<input type="file" id="elf">
+<input type="text" id="stdin" placeholder="stdin for the program" size="32">
+<button id="run" disabled>Run ELF</button>
+<pre id="out">loading…</pre>
+
+<script src="wasm_exec.js"></script>
+<script>
+  const out = document.getElementById('out');
+  const go = new Go();
+  WebAssembly.instantiateStreaming(fetch('rish.wasm'), go.importObject)
+    .then(r => { go.run(r.instance); out.textContent = 'ready'; document.getElementById('run').disabled = false; })
+    .catch(e => { out.textContent = 'failed to load rish.wasm: ' + e; });
+
+  function show(res) {
+    out.textContent = res.output + (res.error ? '\nerror: ' + res.error : '') + '\n[exit ' + res.exitCode + ']';
+  }
+  document.getElementById('hello').onclick = () => show(rishHello());
+  document.getElementById('run').onclick = async () => {
+    const f = document.getElementById('elf').files[0];
+    if (!f) { out.textContent = 'pick an ELF file first'; return; }
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    show(rishRunELF(bytes, f.name, document.getElementById('stdin').value));
+  };
+</script>
+</body>
+</html>

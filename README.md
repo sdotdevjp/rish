@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 14. What works:
+Day 15. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -130,6 +130,16 @@ Day 14. What works:
   `--root`, guest paths pass through to the host as before
 - A built-in guest program that prints `Hello, world!` through a raw
   `write` ecall, with no libc involved
+- A Web front-end (`cmd/rish-wasm`, page in `web/`): the whole
+  sandbox cross-compiles to `GOOS=js GOARCH=wasm`. In the browser it
+  runs the built-in hello world and statically linked ELF programs
+  supplied as bytes, with the guest's stdin as a caller string and
+  its output captured. Host-dependent parts degrade honestly there:
+  socket syscalls return `-ENOSYS`, socket readiness is always
+  none, an `openat` asking for `O_NOFOLLOW` is refused rather than
+  silently following the link, and dynamically linked programs are
+  refused with a message — a browser tab has no filesystem to look
+  the interpreter up in
 
 ```console
 $ go run ./cmd/rish
@@ -284,6 +294,18 @@ pair got: ab
 dgram got: hello from /tmp/rish-tx.sock
 ```
 
+The Web front-end works too — build it and serve the directory:
+
+```console
+$ cd web && ./build.sh
+$ python3 -m http.server --directory web 8080
+```
+
+Open the page, run the built-in hello world, or pick a statically
+linked RISC-V ELF (a static musl hello prints `Hello, musl!` in the
+browser exactly as it does natively). The same page logic was
+verified headlessly under Node.js during development.
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
@@ -293,7 +315,7 @@ dgram got: hello from /tmp/rish-tx.sock
 5. ~~BusyBox shell on musl, then an Alpine rootfs~~
 6. ~~RVC (compressed instructions) and RV64M/A/F/D as programs demand them~~
 7. ~~Signals~~, ~~TTY~~, ~~`poll`~~, ~~sockets~~
-8. Front-ends: Web (Wasm) first, then Android and iOS
+8. Front-ends: ~~Web (Wasm)~~ first, then Android and iOS
 9. Speed, last: threaded code or a JIT, once a shell runs
 
 ## Design rules

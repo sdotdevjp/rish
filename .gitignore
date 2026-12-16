@@ -1,2 +1,2 @@
-/rish
-*.out
+web/rish.wasm
+web/wasm_exec.js
