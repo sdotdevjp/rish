@@ -8,67 +8,21 @@
 //	rishHello()                 -> {output, exitCode}
 //	rishRunELF(bytes, name)     -> {output, exitCode, error}
 //
-// Dynamically linked programs are refused for now: a browser tab
-// has no filesystem to look the interpreter up in. Guest file and
-// socket syscalls likewise have no host behind them here — files
-// fail as missing and sockets return ENOSYS — so the front-end
-// serves programs that compute and print, which is what a first
-// Web target needs.
+// The run logic itself lives in internal/runner, shared with the
+// mobile front-end. Dynamically linked programs are refused
+// there: a browser tab has no filesystem to look the interpreter
+// up in. Guest file and socket syscalls likewise have no host
+// behind them here — files fail as missing and sockets return
+// ENOSYS — so the front-end serves programs that compute and
+// print, which is what a first Web target needs.
 package main
 
 import (
 	"fmt"
 	"syscall/js"
 
-	"github.com/sdotdevjp/rish/internal/elf"
-	"github.com/sdotdevjp/rish/internal/machine"
+	"github.com/sdotdevjp/rish/internal/runner"
 )
-
-const (
-	memSize  = 16 * 1024 * 1024
-	maxSteps = 100_000_000
-	mainBase = 0x10000
-)
-
-func runHello() (string, int) {
-	m := machine.New(memSize, machine.CodeAddr)
-	if err := machine.LoadHello(m); err != nil {
-		return err.Error(), 1
-	}
-	if err := m.Run(maxSteps); err != nil {
-		return string(m.Output) + err.Error(), 1
-	}
-	if m.ExitCode != nil {
-		return string(m.Output), *m.ExitCode
-	}
-	return string(m.Output), 1
-}
-
-func runELF(prog []byte, argv []string, stdin string) (string, int, error) {
-	m := machine.New(memSize, machine.CodeAddr)
-	m.Stdin = []byte(stdin)
-	info, err := elf.LoadAt(m.Mem, prog, mainBase)
-	if err != nil {
-		return "", 1, err
-	}
-	if info.Interp != "" {
-		return "", 1, fmt.Errorf("dynamically linked executables are not supported in the web front-end yet (interpreter: %s)", info.Interp)
-	}
-	m.CPU.PC = info.Entry
-	m.SetBrk(info.Brk)
-	sp, err := m.SetupStack(argv, info.Phdr, info.Phnum, 0, info.Entry)
-	if err != nil {
-		return "", 1, err
-	}
-	m.CPU.SetReg(2, sp)
-	if err := m.Run(maxSteps); err != nil {
-		return string(m.Output), 1, err
-	}
-	if m.ExitCode != nil {
-		return string(m.Output), *m.ExitCode, nil
-	}
-	return string(m.Output), 1, nil
-}
 
 func result(output string, code int, err error) map[string]any {
 	errStr := ""
@@ -80,8 +34,8 @@ func result(output string, code int, err error) map[string]any {
 
 func main() {
 	js.Global().Set("rishHello", js.FuncOf(func(this js.Value, args []js.Value) any {
-		out, code := runHello()
-		return result(out, code, nil)
+		out, code, err := runner.RunHello()
+		return result(out, code, err)
 	}))
 	js.Global().Set("rishRunELF", js.FuncOf(func(this js.Value, args []js.Value) any {
 		if len(args) < 1 {
@@ -97,7 +51,7 @@ func main() {
 		if len(args) > 2 && args[2].Type() == js.TypeString {
 			stdin = args[2].String()
 		}
-		out, code, err := runELF(prog, []string{name}, stdin)
+		out, code, err := runner.RunELF(prog, []string{name}, stdin)
 		return result(out, code, err)
 	}))
 	// Keep the Go runtime alive so the callbacks above stay usable.
