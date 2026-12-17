@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 15. What works:
+Day 16. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -140,6 +140,21 @@ Day 15. What works:
   silently following the link, and dynamically linked programs are
   refused with a message — a browser tab has no filesystem to look
   the interpreter up in
+- A mobile front-end binding (`mobile/`, for `gomobile bind`):
+  the run logic behind the Web front-end now lives once in
+  `internal/runner` — the built-in hello world and statically
+  linked ELF programs supplied as bytes, stdin as a string, output
+  captured — and `mobile` exposes it with the restricted types
+  `gomobile bind` accepts (`Result` struct, byte slices, strings),
+  ready to bind into an Android AAR or an iOS XCFramework. The
+  package cross-compiles for both targets with the plain Go
+  toolchain, which is how it is verified here; the native apps
+  around the binding are still to come. Android guests get the
+  full host-backed machine including sockets (Android shares the
+  Linux syscall ABI the host layer is written against); iOS
+  guests get no sockets yet — the socket syscalls return
+  `-ENOSYS`, as on Web — because Darwin's `select` / `accept`
+  surface and descriptor-set layout differ from Linux's
 
 ```console
 $ go run ./cmd/rish
@@ -306,6 +321,18 @@ linked RISC-V ELF (a static musl hello prints `Hello, musl!` in the
 browser exactly as it does natively). The same page logic was
 verified headlessly under Node.js during development.
 
+The mobile binding cross-compiles for Android and iOS — the
+verification this environment can do without the platform SDKs:
+
+```console
+$ CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build ./mobile
+$ CGO_ENABLED=0 GOOS=ios GOARCH=arm64 go build ./mobile
+```
+
+With gomobile and the SDKs installed, `gomobile bind
+-target=android ./mobile` and `gomobile bind -target=ios
+./mobile` produce the AAR and XCFramework a native app links.
+
 ## Roadmap
 
 1. ~~Enough RV64I to reach the first `ecall`, ELF loader, hello world~~
@@ -316,6 +343,7 @@ verified headlessly under Node.js during development.
 6. ~~RVC (compressed instructions) and RV64M/A/F/D as programs demand them~~
 7. ~~Signals~~, ~~TTY~~, ~~`poll`~~, ~~sockets~~
 8. Front-ends: ~~Web (Wasm)~~ first, then Android and iOS
+   (~~binding package~~; the native apps are still to come)
 9. Speed, last: threaded code or a JIT, once a shell runs
 
 ## Design rules

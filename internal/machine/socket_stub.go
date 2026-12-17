@@ -1,10 +1,14 @@
-//go:build js
+//go:build js || ios
 
 package machine
 
-// There are no host sockets in a browser: every socket syscall
-// returns ENOSYS, as an unknown syscall does, so guests that probe
-// for sockets degrade exactly as they do on a kernel without them.
+// There are no host sockets behind this build: in a browser there
+// is no host at all, and on iOS the host socket layer is written
+// against the Linux syscall ABI (Select's return values, Accept4,
+// the FdSet layout), which Darwin does not share. Every socket
+// syscall returns ENOSYS, as an unknown syscall does, so guests
+// that probe for sockets degrade exactly as they do on a kernel
+// without them.
 
 func (m *Machine) socket(domain, typ, protocol uint64) uint64 { return enosys }
 
