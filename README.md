@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 16. What works:
+Day 17. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -98,7 +98,15 @@ Day 16. What works:
   `ppoll` readiness comes from the host kernel, and a unix socket
   path inside a guest root resolves inside the root. Blocking is
   the host's: a receive with nothing behind it waits on the host
-  socket, as a guest thread would
+  socket, as a guest thread would. Darwin hosts (macOS and iOS)
+  run the same layer through a translation of the guest's ABI
+  numbers — address families (`AF_INET6` is 30 there, not 10),
+  `SOL_SOCKET` option numbers, `MSG_*` flags and errno numbers —
+  plus `accept` in place of `accept4` and a 32-bit-word `FdSet`
+  for readiness; the one refusal there is an abstract unix
+  socket, which Darwin does not have and which returns
+  `EOPNOTSUPP`. That path is verified by cross-compiling for
+  `darwin/arm64` and `ios/arm64`; it has not run on a device yet
 - Processes: `clone`, `execve` and `wait4`. There is only ever one
   running process: a forked child runs to completion inside the
   `clone` syscall, on a copy of the parent's memory and a descriptor
@@ -149,12 +157,10 @@ Day 16. What works:
   ready to bind into an Android AAR or an iOS XCFramework. The
   package cross-compiles for both targets with the plain Go
   toolchain, which is how it is verified here; the native apps
-  around the binding are still to come. Android guests get the
-  full host-backed machine including sockets (Android shares the
-  Linux syscall ABI the host layer is written against); iOS
-  guests get no sockets yet — the socket syscalls return
-  `-ENOSYS`, as on Web — because Darwin's `select` / `accept`
-  surface and descriptor-set layout differ from Linux's
+  around the binding are still to come. Android and iOS guests
+  both get the full host-backed machine including sockets:
+  Android shares the guest's Linux ABI, and iOS goes through the
+  Darwin translation described above
 
 ```console
 $ go run ./cmd/rish
