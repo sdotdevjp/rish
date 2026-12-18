@@ -20,12 +20,10 @@
 // built-in hello world and statically linked ELF programs given
 // as bytes, with output captured. Runs are synchronous and can
 // take a while for large programs — call from a background
-// thread, never the UI thread. Platform limits differ: Android
-// guests get the full host-backed machine, including sockets;
-// iOS guests get no sockets yet (the socket syscalls return
-// ENOSYS, as on Web), because the host socket layer is written
-// against the Linux syscall ABI that Android shares and Darwin
-// does not.
+// thread, never the UI thread. Android and iOS guests both get
+// the full host-backed machine, including sockets: Android shares
+// the guest's Linux ABI, while iOS goes through the Darwin ABI
+// translation in internal/machine (socket_abi_darwin.go).
 package mobile
 
 import "github.com/sdotdevjp/rish/internal/runner"

@@ -1,4 +1,4 @@
-//go:build !js && !ios
+//go:build linux || android
 
 package machine
 

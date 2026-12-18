@@ -1,26 +1,40 @@
-//go:build !js && !ios
+//go:build !js
 
 package machine
 
 import (
 	"encoding/binary"
 	"syscall"
-	"unsafe"
 )
+
+const (
+	eafnosupport = ^uint64(96) // -EAFNOSUPPORT (97)
+	eopnotsupp   = ^uint64(94) // -EOPNOTSUPP (95)
+	enoprotoopt  = ^uint64(91) // -ENOPROTOOPT (92)
+)
+
+// Host calls go through the translation in socket_abi_*.go: on a
+// Linux host it is the identity, on Darwin (macOS / iOS) it maps
+// the guest's families, option numbers, message flags and errno
+// numbers to the host's, and supplies the calls Darwin lacks.
 
 func (m *Machine) socket(domain, typ, protocol uint64) uint64 {
 	base, nonblock, ret := parseSockType(typ)
 	if ret != 0 {
 		return ret
 	}
-	fd, err := syscall.Socket(int(domain), base, int(protocol))
+	hf, ok := hostFamily(int(domain))
+	if !ok {
+		return eafnosupport
+	}
+	fd, err := syscall.Socket(hf, base, int(protocol))
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	if nonblock {
 		if err := syscall.SetNonblock(fd, true); err != nil {
 			syscall.Close(fd)
-			return errnoRet(err)
+			return sockErrnoRet(err)
 		}
 	}
 	return m.installFd(&fileDesc{
@@ -34,9 +48,13 @@ func (m *Machine) socketpair(domain, typ, protocol, svAddr uint64) uint64 {
 	if ret != 0 {
 		return ret
 	}
-	fds, err := syscall.Socketpair(int(domain), base, int(protocol))
+	hf, ok := hostFamily(int(domain))
+	if !ok {
+		return eafnosupport
+	}
+	fds, err := syscall.Socketpair(hf, base, int(protocol))
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	for i, hfd := range fds {
 		if nonblock {
@@ -92,6 +110,9 @@ func (m *Machine) guestSockaddr(addr, addrlen uint64) (syscall.Sockaddr, uint64)
 	case afUnix:
 		name := raw[2:]
 		if len(name) > 0 && name[0] == 0 {
+			if !hostAbstractUnix {
+				return nil, eopnotsupp
+			}
 			// Abstract socket: Go spells it with a leading '@'.
 			end := 1
 			for end < len(name) && name[end] != 0 {
@@ -114,7 +135,7 @@ func (m *Machine) guestSockaddr(addr, addrlen uint64) (syscall.Sockaddr, uint64)
 		}
 		return &syscall.SockaddrUnix{Name: path}, 0
 	}
-	return nil, ^uint64(96) // -EAFNOSUPPORT (97)
+	return nil, eafnosupport
 }
 
 // sockaddrBytes renders a host Sockaddr in guest layout.
@@ -187,7 +208,7 @@ func (m *Machine) bind(fd, addr, addrlen uint64) uint64 {
 		return ret
 	}
 	if err := syscall.Bind(d.sock.fd, sa); err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	return 0
 }
@@ -202,7 +223,7 @@ func (m *Machine) connect(fd, addr, addrlen uint64) uint64 {
 		return ret
 	}
 	if err := syscall.Connect(d.sock.fd, sa); err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	return 0
 }
@@ -213,7 +234,7 @@ func (m *Machine) listen(fd, backlog uint64) uint64 {
 		return ret
 	}
 	if err := syscall.Listen(d.sock.fd, int(backlog)); err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	return 0
 }
@@ -226,9 +247,9 @@ func (m *Machine) accept4(fd, addr, addrlenAddr, flags uint64) uint64 {
 	if flags&^(sockNonblock|sockCloexec) != 0 {
 		return einval
 	}
-	nfd, sa, err := syscall.Accept4(d.sock.fd, int(flags))
+	nfd, sa, err := hostAccept(d.sock.fd, flags)
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	if ret := m.writeSockaddr(addr, addrlenAddr, sa); ret != 0 {
 		syscall.Close(nfd)
@@ -254,7 +275,7 @@ func (m *Machine) sockname(fd, addr, addrlenAddr uint64, peer bool) uint64 {
 		sa, err = syscall.Getsockname(d.sock.fd)
 	}
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	return m.writeSockaddr(addr, addrlenAddr, sa)
 }
@@ -280,12 +301,12 @@ func (m *Machine) sendto(fd, buf, length, flags, destAddr, destLen uint64) uint6
 		if ret != 0 {
 			return ret
 		}
-		err = syscall.Sendto(d.sock.fd, tmp, int(flags), sa)
+		err = syscall.Sendto(d.sock.fd, tmp, hostMsgFlags(flags), sa)
 	} else {
-		err = syscall.Sendto(d.sock.fd, tmp, int(flags), nil)
+		err = syscall.Sendto(d.sock.fd, tmp, hostMsgFlags(flags), nil)
 	}
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	return length
 }
@@ -299,9 +320,9 @@ func (m *Machine) recvfrom(fd, buf, length, flags, srcAddr, srcLenAddr uint64) u
 		return ebadf
 	}
 	tmp := make([]byte, length)
-	n, sa, err := syscall.Recvfrom(d.sock.fd, tmp, int(flags))
+	n, sa, err := syscall.Recvfrom(d.sock.fd, tmp, hostMsgFlags(flags))
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	if n > 0 {
 		if err := m.Mem.WriteBytes(buf, tmp[:n]); err != nil {
@@ -316,10 +337,12 @@ func (m *Machine) recvfrom(fd, buf, length, flags, srcAddr, srcLenAddr uint64) u
 	return uint64(n)
 }
 
-// setsockopt / getsockopt pass the guest's option buffer straight to
-// the host kernel: option layouts at SOL_SOCKET and IPPROTO_* levels
-// match between the guest ABI and the host for the scalar options
-// guests use (SO_REUSEADDR, SO_ERROR, TCP_NODELAY, …).
+// setsockopt / getsockopt pass the guest's option buffer to the
+// host kernel through rawSetsockopt / rawGetsockopt: on a Linux
+// host the option numbers and layouts are the guest's own; on
+// Darwin hostSockopt translates the numbers and the fixup hooks
+// translate the values whose layouts differ (SO_ERROR's errno,
+// the SO_*TIMEO timevals).
 
 func (m *Machine) setsockopt(fd, level, optname, optval, optlen uint64) uint64 {
 	d, ret := m.sockDesc(fd)
@@ -336,15 +359,13 @@ func (m *Machine) setsockopt(fd, level, optname, optval, optlen uint64) uint64 {
 			return efault
 		}
 	}
-	var p unsafe.Pointer
-	if len(val) > 0 {
-		p = unsafe.Pointer(&val[0])
+	hlevel, hopt, ok := hostSockopt(level, optname)
+	if !ok {
+		return enoprotoopt
 	}
-	_, _, errno := syscall.Syscall6(syscall.SYS_SETSOCKOPT,
-		uintptr(d.sock.fd), uintptr(level), uintptr(optname),
-		uintptr(p), uintptr(optlen), 0)
-	if errno != 0 {
-		return ^uint64(uint64(errno) - 1)
+	val = fixupSetsockoptValue(level, optname, val)
+	if err := rawSetsockopt(d.sock.fd, hlevel, hopt, val); err != nil {
+		return sockErrnoRet(err)
 	}
 	return 0
 }
@@ -361,20 +382,18 @@ func (m *Machine) getsockopt(fd, level, optname, optval, optlenAddr uint64) uint
 	if optlen > 4096 {
 		return einval
 	}
+	hlevel, hopt, ok := hostSockopt(level, optname)
+	if !ok {
+		return enoprotoopt
+	}
 	val := make([]byte, optlen)
-	n := uintptr(optlen)
-	var p unsafe.Pointer
-	if len(val) > 0 {
-		p = unsafe.Pointer(&val[0])
+	n, rerr := rawGetsockopt(d.sock.fd, hlevel, hopt, val)
+	if rerr != nil {
+		return sockErrnoRet(rerr)
 	}
-	_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT,
-		uintptr(d.sock.fd), uintptr(level), uintptr(optname),
-		uintptr(p), uintptr(unsafe.Pointer(&n)), 0)
-	if errno != 0 {
-		return ^uint64(uint64(errno) - 1)
-	}
+	val = fixupGetsockoptValue(level, optname, val[:n])
 	if optval != 0 && n > 0 {
-		if err := m.Mem.WriteBytes(optval, val[:n]); err != nil {
+		if err := m.Mem.WriteBytes(optval, val); err != nil {
 			return efault
 		}
 	}
@@ -390,7 +409,7 @@ func (m *Machine) shutdown(fd, how uint64) uint64 {
 		return ret
 	}
 	if err := syscall.Shutdown(d.sock.fd, int(how)); err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	return 0
 }
@@ -433,12 +452,12 @@ func (m *Machine) sendmsg(fd, msgAddr, flags uint64) uint64 {
 		if ret != 0 {
 			return ret
 		}
-		serr = syscall.Sendto(d.sock.fd, data, int(flags), sa)
+		serr = syscall.Sendto(d.sock.fd, data, hostMsgFlags(flags), sa)
 	} else {
-		serr = syscall.Sendto(d.sock.fd, data, int(flags), nil)
+		serr = syscall.Sendto(d.sock.fd, data, hostMsgFlags(flags), nil)
 	}
 	if serr != nil {
-		return errnoRet(serr)
+		return sockErrnoRet(serr)
 	}
 	return uint64(len(data))
 }
@@ -477,9 +496,9 @@ func (m *Machine) recvmsg(fd, msgAddr, flags uint64) uint64 {
 		total += length
 	}
 	tmp := make([]byte, total)
-	n, sa, err := syscall.Recvfrom(d.sock.fd, tmp, int(flags))
+	n, sa, err := syscall.Recvfrom(d.sock.fd, tmp, hostMsgFlags(flags))
 	if err != nil {
-		return errnoRet(err)
+		return sockErrnoRet(err)
 	}
 	got := n
 	if uint64(got) > total {
