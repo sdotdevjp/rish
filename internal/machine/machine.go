@@ -14,45 +14,50 @@ import (
 )
 
 const (
-	SysDup           = 23
-	SysDup3          = 24
-	SysFcntl         = 25
-	SysIoctl         = 29
-	SysUnlinkat      = 35
-	SysGetcwd        = 17
-	SysChdir         = 49
-	SysFchdir        = 50
-	SysOpenat        = 56
-	SysClose         = 57
-	SysPipe2         = 59
-	SysGetdents64    = 61
-	SysLseek         = 62
-	SysRead          = 63
-	SysWrite         = 64
-	SysReadv         = 65
-	SysWritev        = 66
-	SysPpoll         = 73
-	SysNewfstatat    = 79
-	SysFstat         = 80
-	SysExit          = 93
-	SysExitGroup     = 94
-	SysSetTidAddress = 96
-	SysSetRobustList = 99
-	SysUname         = 160
-	SysGetpid        = 172
-	SysGeteuid       = 173
-	SysGetuid        = 174
-	SysGetgid        = 175
-	SysGetegid       = 176
-	SysGettid        = 178
-	SysBrk           = 214
-	SysMunmap        = 215
-	SysClone         = 220
-	SysExecve        = 221
-	SysMmap          = 222
-	SysMprotect      = 226
-	SysWait4         = 260
-	SysPrlimit64     = 261
+	SysDup            = 23
+	SysDup3           = 24
+	SysFcntl          = 25
+	SysIoctl          = 29
+	SysUnlinkat       = 35
+	SysGetcwd         = 17
+	SysChdir          = 49
+	SysFchdir         = 50
+	SysOpenat         = 56
+	SysClose          = 57
+	SysPipe2          = 59
+	SysGetdents64     = 61
+	SysLseek          = 62
+	SysRead           = 63
+	SysWrite          = 64
+	SysReadv          = 65
+	SysWritev         = 66
+	SysPpoll          = 73
+	SysNanosleep      = 101
+	SysClockGettime   = 113
+	SysClockGetres    = 114
+	SysClockNanosleep = 115
+	SysGettimeofday   = 169
+	SysNewfstatat     = 79
+	SysFstat          = 80
+	SysExit           = 93
+	SysExitGroup      = 94
+	SysSetTidAddress  = 96
+	SysSetRobustList  = 99
+	SysUname          = 160
+	SysGetpid         = 172
+	SysGeteuid        = 173
+	SysGetuid         = 174
+	SysGetgid         = 175
+	SysGetegid        = 176
+	SysGettid         = 178
+	SysBrk            = 214
+	SysMunmap         = 215
+	SysClone          = 220
+	SysExecve         = 221
+	SysMmap           = 222
+	SysMprotect       = 226
+	SysWait4          = 260
+	SysPrlimit64      = 261
 )
 
 // Negative errno values in two's-complement form, as a guest sees them
@@ -414,6 +419,16 @@ func (m *Machine) handleSyscall() {
 		ret = m.readvFd(a0, a1, a2)
 	case SysPpoll:
 		ret = m.ppoll(a0, a1, a2)
+	case SysNanosleep:
+		ret = m.nanosleep(a0, a1)
+	case SysClockGettime:
+		ret = m.clockGettime(a0, a1)
+	case SysClockGetres:
+		ret = m.clockGetres(a0, a1)
+	case SysClockNanosleep:
+		ret = m.clockNanosleep(a0, a1, a2, a3)
+	case SysGettimeofday:
+		ret = m.gettimeofday(a0, a1)
 	case SysSocket:
 		ret = m.socket(a0, a1, a2)
 	case SysSocketpair:
