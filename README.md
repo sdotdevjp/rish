@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 17. What works:
+Day 18. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -56,6 +56,17 @@ Day 17. What works:
   It never blocks: execution is sequential, so a descriptor that is
   not ready now cannot become ready by waiting, and `ppoll` returns
   0 at once as if the timeout had expired
+- Time: `clock_gettime`, `clock_getres`, `gettimeofday` and the
+  sleeps (`nanosleep`, `clock_nanosleep`), all from the host's
+  clocks — `CLOCK_REALTIME` is the wall clock, the monotonic
+  family counts from the host process start, the CPU-time clocks
+  report elapsed time, and `clock_getres` reports 1ns (1ms for
+  the COARSE clocks). The sleeps really sleep: no other process
+  needs to run for time to pass. Both `clock_gettime` and its
+  musl fallback `gettimeofday` are implemented, because musl's
+  fallback ignores the second call's return value — with both
+  missing, BusyBox `date` printed a garbage 1970 date built from
+  uninitialised stack instead of failing
 - Signals: `kill`, `tkill`, `tgkill`, `rt_sigaction`,
   `rt_sigprocmask`, `rt_sigpending` and `rt_sigreturn`. Delivery is
   synchronous — the process only ever signals itself — and follows
@@ -287,6 +298,15 @@ empty=0
 filled=1 rev=1
 hup=1 in=1
 inf=1
+```
+
+Time works too — BusyBox `date` agrees with the host clock, and
+`sleep` takes the time it asks for:
+
+```console
+$ go run ./cmd/rish busybox date -u +%s
+1797686871
+$ go run ./cmd/rish busybox sleep 1   # takes one second
 ```
 
 A terminal appears only when the caller asks for one — the same
