@@ -9,7 +9,6 @@ import (
 
 const (
 	eafnosupport = ^uint64(96) // -EAFNOSUPPORT (97)
-	eopnotsupp   = ^uint64(94) // -EOPNOTSUPP (95)
 	enoprotoopt  = ^uint64(91) // -ENOPROTOOPT (92)
 )
 

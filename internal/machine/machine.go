@@ -18,7 +18,20 @@ const (
 	SysDup3           = 24
 	SysFcntl          = 25
 	SysIoctl          = 29
+	SysMkdirat        = 34
 	SysUnlinkat       = 35
+	SysSymlinkat      = 36
+	SysLinkat         = 37
+	SysRenameat       = 38
+	SysTruncate       = 45
+	SysFtruncate      = 46
+	SysFaccessat      = 48
+	SysFchmod         = 52
+	SysFchmodat       = 53
+	SysFchownat       = 54
+	SysFchown         = 55
+	SysReadlinkat     = 78
+	SysUtimensat      = 88
 	SysGetcwd         = 17
 	SysChdir          = 49
 	SysFchdir         = 50
@@ -58,6 +71,8 @@ const (
 	SysMprotect       = 226
 	SysWait4          = 260
 	SysPrlimit64      = 261
+	SysRenameat2      = 276
+	SysFchmodat2      = 452
 )
 
 // Negative errno values in two's-complement form, as a guest sees them
@@ -401,6 +416,36 @@ func (m *Machine) handleSyscall() {
 		ret = m.dup3(a0, a1, a2)
 	case SysUnlinkat:
 		ret = m.unlinkat(a0, a1, a2)
+	case SysMkdirat:
+		ret = m.mkdirat(a0, a1, a2)
+	case SysSymlinkat:
+		ret = m.symlinkat(a0, a1, a2)
+	case SysLinkat:
+		ret = m.linkat(a0, a1, a2, a3, a4)
+	case SysRenameat:
+		ret = m.renameat(a0, a1, a2, a3)
+	case SysRenameat2:
+		ret = m.renameat2(a0, a1, a2, a3, a4)
+	case SysReadlinkat:
+		ret = m.readlinkat(a0, a1, a2, a3)
+	case SysFaccessat:
+		ret = m.faccessat(a0, a1, a2, a3)
+	case SysFchmod:
+		ret = m.fchmod(a0, a1)
+	case SysFchmodat:
+		ret = m.fchmodat(a0, a1, a2)
+	case SysFchmodat2:
+		ret = m.fchmodat2(a0, a1, a2, a3)
+	case SysFchown:
+		ret = m.fchown(a0, a1, a2)
+	case SysFchownat:
+		ret = m.fchownat(a0, a1, a2, a3, a4)
+	case SysTruncate:
+		ret = m.truncatePath(a0, a1)
+	case SysFtruncate:
+		ret = m.ftruncate(a0, a1)
+	case SysUtimensat:
+		ret = m.utimensat(a0, a1, a2, a3)
 	case SysOpenat:
 		ret = m.openat(a0, a1, a2, a3)
 	case SysClose:
