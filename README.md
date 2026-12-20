@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 18. What works:
+Day 19. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -47,6 +47,17 @@ Day 18. What works:
   (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
   `getpid` and the other id syscalls; anything else returns `-ENOSYS`
+- Name and metadata syscalls: `mkdirat`, `symlinkat`, `linkat`,
+  `renameat`, `renameat2` (plain renames and `RENAME_NOREPLACE`;
+  `RENAME_EXCHANGE` / `RENAME_WHITEOUT` are refused), `readlinkat`,
+  `faccessat`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`,
+  `fchownat`, `truncate`, `ftruncate` and `utimensat` (explicit
+  times, `UTIME_NOW` / `UTIME_OMIT`, and a symlink's own times with
+  `AT_SYMLINK_NOFOLLOW`). `fchmodat` takes no flags argument in
+  the kernel ABI — it always follows a final symlink, and musl
+  leaves the fourth register unset — so the flags form is
+  `fchmodat2`, as on Linux. Symlink targets are stored and read
+  back verbatim: they are guest paths, never host paths
 - `ppoll` (syscall 73 — RISC-V Linux has no legacy `poll`; musl's
   `poll()` is built on `ppoll`): readiness for the stdin buffer
   (readable, at EOF as well), the captured output (writable), host
@@ -249,7 +260,6 @@ ls: /nonexistent: No such file or directory
 The BusyBox shell works too — scripts and `sh -c`, external
 commands, pipelines, redirections, command substitution, functions
 and exit statuses:
-
 ```console
 $ go run ./cmd/rish busybox sh -c 'cat file.txt | wc -l'
         1
@@ -257,6 +267,16 @@ $ printf 'x=$(cat file.txt)\necho "got: $x"\nexit 3\n' | go run ./cmd/rish busyb
 got: …
 $ echo $?
 3
+```
+
+File management works too — the name and metadata syscalls behind
+`mkdir`, `ln`, `mv`, `chmod`, `touch`, `readlink` and `truncate`,
+inside the shell, in a plain directory or a guest root alike:
+
+```console
+$ go run ./cmd/rish busybox sh -c 'mkdir d; echo hi > d/f; ln -s d/f l; mv d/f d/g; chmod 600 d/g; readlink l; touch -d @1000000000 d/g; stat -c %Y d/g'
+d/f
+1000000000
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
