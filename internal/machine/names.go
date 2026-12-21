@@ -11,14 +11,15 @@ import (
 // live here; until these existed they all failed with ENOSYS.
 //
 // Syscall numbers and constants follow the asm-generic ABI used by
-// RISC-V Linux: mknodat=33 (not implemented: the host has no portable
-// mknod), mkdirat=34, symlinkat=36, linkat=37, renameat=38,
+// RISC-V Linux: mknodat=33, mkdirat=34, symlinkat=36, linkat=37,
+// renameat=38,
 // truncate=45, ftruncate=46, faccessat=48, fchmod=52, fchmodat=53,
 // fchownat=54, fchown=55, readlinkat=78, utimensat=88,
 // renameat2=276, fchmodat2=452, AT_SYMLINK_NOFOLLOW=0x100,
 // AT_SYMLINK_FOLLOW=0x400, AT_EMPTY_PATH=0x1000.
 
 const (
+	eperm      = ^uint64(0)  // -1
 	eexist     = ^uint64(16) // -17
 	eopnotsupp = ^uint64(94) // -95
 )
@@ -28,6 +29,62 @@ const (
 	atSymlinkFollow   = 0x400
 	atEmptyPath       = 0x1000
 )
+
+// File types in a mknodat mode (the S_IFMT field).
+const (
+	sIFMT   = 0o170000
+	sIFIFO  = 0o010000
+	sIFCHR  = 0o020000
+	sIFDIR  = 0o040000
+	sIFBLK  = 0o060000
+	sIFREG  = 0o100000
+	sIFLNK  = 0o120000
+	sIFSOCK = 0o140000
+)
+
+// mknodat creates a filesystem node, following the kernel's
+// may_mknod rules (fs/namei.c): a regular file (type S_IFREG or 0),
+// a FIFO and a socket node need no privilege, a directory is
+// EPERM, and any other type — a symlink included — is EINVAL.
+// Character and block devices need CAP_MKNOD in the kernel; the
+// guest is an unprivileged uid 1000 with no capabilities, so they
+// are refused with EPERM rather than created with whatever
+// privilege the host process happens to have. dev is meaningful
+// only for devices and is therefore never used here. Creation is
+// exclusive: an existing entry is EEXIST, as the kernel reports.
+func (m *Machine) mknodat(dirfd, pathAddr, mode, dev uint64) uint64 {
+	path, err := m.readGuestString(pathAddr)
+	if err != nil {
+		return efault
+	}
+	if path == "" {
+		return enoent
+	}
+	switch mode & sIFMT {
+	case 0, sIFREG, sIFIFO, sIFSOCK:
+		// created below
+	case sIFDIR, sIFCHR, sIFBLK:
+		return eperm
+	default:
+		return einval
+	}
+	hostPath, _, ret := m.translatePath(dirfd, path, false)
+	if ret != 0 {
+		return ret
+	}
+	if mode&sIFMT == sIFIFO || mode&sIFMT == sIFSOCK {
+		return mknodSpecial(hostPath, mode)
+	}
+	f, err := os.OpenFile(hostPath, os.O_RDWR|os.O_CREATE|os.O_EXCL,
+		os.FileMode(mode&0o7777))
+	if err != nil {
+		return errnoRet(err)
+	}
+	if err := f.Close(); err != nil {
+		return errnoRet(err)
+	}
+	return 0
+}
 
 // mkdirat creates a directory. The final component is the new entry,
 // so it is not followed if a symlink somehow already sits there —

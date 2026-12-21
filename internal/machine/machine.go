@@ -18,6 +18,7 @@ const (
 	SysDup3           = 24
 	SysFcntl          = 25
 	SysIoctl          = 29
+	SysMknodat        = 33
 	SysMkdirat        = 34
 	SysUnlinkat       = 35
 	SysSymlinkat      = 36
@@ -416,6 +417,8 @@ func (m *Machine) handleSyscall() {
 		ret = m.dup3(a0, a1, a2)
 	case SysUnlinkat:
 		ret = m.unlinkat(a0, a1, a2)
+	case SysMknodat:
+		ret = m.mknodat(a0, a1, a2, a3)
 	case SysMkdirat:
 		ret = m.mkdirat(a0, a1, a2)
 	case SysSymlinkat:

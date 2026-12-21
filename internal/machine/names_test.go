@@ -297,6 +297,80 @@ func TestUtimensatExplicitAndOmit(t *testing.T) {
 	}
 }
 
+func TestMknodatRegularFifoAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	m := New(0x10000, CodeAddr)
+
+	// A regular file (S_IFREG) is created empty, with its
+	// permission bits.
+	reg := filepath.Join(dir, "reg")
+	putPath(t, m, reg)
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFREG|0o640, 0); ret != 0 {
+		t.Fatalf("mknodat regular = %d, want 0", int64(ret))
+	}
+	if info, err := os.Stat(reg); err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		t.Fatalf("regular node wrong: %v %v", info, err)
+	} else if info.Mode().Perm() != 0o640 {
+		t.Fatalf("regular mode = %o, want 640", info.Mode().Perm())
+	}
+	// Type 0 is a regular file too, and creating either again is
+	// EEXIST.
+	plain := filepath.Join(dir, "plain")
+	putPath(t, m, plain)
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, 0o644, 0); ret != 0 {
+		t.Fatalf("mknodat type 0 = %d, want 0", int64(ret))
+	}
+	putPath(t, m, reg)
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFREG|0o644, 0); ret != eexist {
+		t.Fatalf("mknodat again = %d, want EEXIST", int64(ret))
+	}
+
+	// A FIFO is a named pipe on the host.
+	fifo := filepath.Join(dir, "fifo")
+	putPath(t, m, fifo)
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFIFO|0o644, 0); ret != 0 {
+		t.Fatalf("mknodat fifo = %d, want 0", int64(ret))
+	}
+	if info, err := os.Stat(fifo); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("fifo node wrong: %v %v", info, err)
+	}
+
+	// Devices and directories are EPERM (the guest has no
+	// CAP_MKNOD), a symlink type is EINVAL, and an empty path is
+	// ENOENT.
+	dev := filepath.Join(dir, "null")
+	putPath(t, m, dev)
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFCHR|0o666, 0x103); ret != eperm {
+		t.Fatalf("mknodat char device = %d, want EPERM", int64(ret))
+	}
+	if _, err := os.Stat(dev); !os.IsNotExist(err) {
+		t.Fatalf("device node was created: %v", err)
+	}
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFDIR|0o755, 0); ret != eperm {
+		t.Fatalf("mknodat directory = %d, want EPERM", int64(ret))
+	}
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFLNK|0o777, 0); ret != einval {
+		t.Fatalf("mknodat symlink = %d, want EINVAL", int64(ret))
+	}
+	putPath(t, m, "")
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFREG|0o644, 0); ret != enoent {
+		t.Fatalf("mknodat empty path = %d, want ENOENT", int64(ret))
+	}
+}
+
+func TestMknodatInsideRoot(t *testing.T) {
+	root := t.TempDir()
+	m := New(0x10000, CodeAddr)
+	m.Root = root
+	putPath(t, m, "/fifo")
+	if ret := m.syscallForTest(SysMknodat, atFDCWD, pathAddr, sIFIFO|0o644, 0); ret != 0 {
+		t.Fatalf("mknodat in root = %d, want 0", int64(ret))
+	}
+	if info, err := os.Stat(filepath.Join(root, "fifo")); err != nil || info.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("fifo not created inside root: %v %v", info, err)
+	}
+}
+
 func TestNameSyscallsInsideRoot(t *testing.T) {
 	root := t.TempDir()
 	m := New(0x10000, CodeAddr)
