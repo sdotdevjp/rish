@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 19. What works:
+Day 20. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -47,7 +47,7 @@ Day 19. What works:
   (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
   `getpid` and the other id syscalls; anything else returns `-ENOSYS`
-- Name and metadata syscalls: `mkdirat`, `symlinkat`, `linkat`,
+- Name and metadata syscalls: `mknodat`, `mkdirat`, `symlinkat`, `linkat`,
   `renameat`, `renameat2` (plain renames and `RENAME_NOREPLACE`;
   `RENAME_EXCHANGE` / `RENAME_WHITEOUT` are refused), `readlinkat`,
   `faccessat`, `fchmod`, `fchmodat`, `fchmodat2`, `fchown`,
@@ -57,7 +57,12 @@ Day 19. What works:
   the kernel ABI — it always follows a final symlink, and musl
   leaves the fourth register unset — so the flags form is
   `fchmodat2`, as on Linux. Symlink targets are stored and read
-  back verbatim: they are guest paths, never host paths
+  back verbatim: they are guest paths, never host paths.
+  `mknodat` creates regular files, FIFOs and socket nodes;
+  character and block devices are `EPERM`, as they are for any
+  unprivileged caller — the guest is uid 1000 with no
+  `CAP_MKNOD`, and the host process's privilege is not the
+  guest's to spend
 - `ppoll` (syscall 73 — RISC-V Linux has no legacy `poll`; musl's
   `poll()` is built on `ppoll`): readiness for the stdin buffer
   (readable, at EOF as well), the captured output (writable), host
@@ -277,6 +282,16 @@ inside the shell, in a plain directory or a guest root alike:
 $ go run ./cmd/rish busybox sh -c 'mkdir d; echo hi > d/f; ln -s d/f l; mv d/f d/g; chmod 600 d/g; readlink l; touch -d @1000000000 d/g; stat -c %Y d/g'
 d/f
 1000000000
+```
+
+Node creation works too — `mknodat` behind BusyBox `mkfifo` and
+`mknod`, with device nodes refused as they are for any
+unprivileged caller:
+
+```console
+$ go run ./cmd/rish busybox sh -c 'mknod p p; ls -l p; mknod null c 1 3'
+prw-rw----    1 1000     1000             0 Dec 21 16:25 p
+mknod: null: Operation not permitted
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
