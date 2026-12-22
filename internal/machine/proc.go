@@ -160,6 +160,8 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	savedFds := m.fds
 	savedBrk, savedBrkBase, savedMmap := m.brk, m.brkBase, m.mmapNext
 	savedPid, savedChildren := m.pid, m.liveChildren
+	m.identityInit()
+	savedIdentity := [4]uint64{m.ppid, m.pgid, m.sid, m.umask}
 	savedCwd := m.cwd
 	savedSigMask, savedExitSig := m.sigMask, m.exitSig
 	savedSigPending, savedPendingFrom := m.sigPending, m.sigPendingFrom
@@ -174,6 +176,8 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 
 	m.nextPid++
 	m.pid = childPid
+	m.ppid = savedPid // the child's parent is the cloner; its group,
+	// session and umask are inherited unchanged (see ids.go)
 	m.sigPending = 0 // pending signals are not inherited by a child
 	m.sigPendingFrom = [65]pendingInfo{}
 	m.exitSig = 0
@@ -225,6 +229,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	m.fds = savedFds
 	m.brk, m.brkBase, m.mmapNext = savedBrk, savedBrkBase, savedMmap
 	m.pid = savedPid
+	m.ppid, m.pgid, m.sid, m.umask = savedIdentity[0], savedIdentity[1], savedIdentity[2], savedIdentity[3]
 	m.cwd = savedCwd
 	m.sigMask, m.exitSig = savedSigMask, savedExitSig
 	m.sigPending, m.sigPendingFrom = savedSigPending, savedPendingFrom

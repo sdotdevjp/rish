@@ -58,11 +58,18 @@ const (
 	SysSetTidAddress  = 96
 	SysSetRobustList  = 99
 	SysUname          = 160
+	SysSetpgid        = 154
+	SysGetpgid        = 155
+	SysGetsid         = 156
+	SysSetsid         = 157
+	SysGetgroups      = 158
+	SysUmask          = 166
 	SysGetpid         = 172
-	SysGeteuid        = 173
+	SysGetppid        = 173
 	SysGetuid         = 174
-	SysGetgid         = 175
-	SysGetegid        = 176
+	SysGeteuid        = 175
+	SysGetgid         = 176
+	SysGetegid        = 177
 	SysGettid         = 178
 	SysBrk            = 214
 	SysMunmap         = 215
@@ -133,6 +140,10 @@ type Machine struct {
 	exitSig        int
 
 	pid          uint64
+	ppid         uint64 // parent pid (0 for the initial process)
+	pgid         uint64 // process group id; 0 means not yet initialised
+	sid          uint64 // session id
+	umask        uint64 // file creation mask (see ids.go)
 	nextPid      uint64
 	liveChildren int // forked children not yet reaped by wait4
 	zombies      map[uint64]uint64
@@ -407,6 +418,20 @@ func (m *Machine) handleSyscall() {
 		ret = m.wait4(a0, a1, a2)
 	case SysGetpid, SysGettid:
 		ret = m.pidVal()
+	case SysGetppid:
+		ret = m.getppid()
+	case SysGetpgid:
+		ret = m.getpgid(a0)
+	case SysGetsid:
+		ret = m.getsid(a0)
+	case SysSetsid:
+		ret = m.setsid()
+	case SysSetpgid:
+		ret = m.setpgid(a0, a1)
+	case SysGetgroups:
+		ret = m.getgroups(a0)
+	case SysUmask:
+		ret = m.umaskSys(a0)
 	case SysGetuid, SysGeteuid, SysGetgid, SysGetegid:
 		ret = 1000 // the uid/gid the auxv already advertises
 	case SysFcntl:
