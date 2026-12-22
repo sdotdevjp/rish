@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 20. What works:
+Day 21. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -47,6 +47,16 @@ Day 20. What works:
   (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
   `getpid` and the other id syscalls; anything else returns `-ENOSYS`
+- Process identity: `getppid`, `getpgid`, `getsid`, `setsid`,
+  `setpgid`, `getgroups` and `umask`, on the corrected asm-generic
+  numbering (173 is `getppid`, not `geteuid`; `getegid` is 177 and
+  no longer falls through to `-ENOSYS`). The initial process is
+  pid 1 with parent 0, leader of its own process group and session;
+  a forked child inherits the group and session, records its
+  parent, and can `setsid` (a group leader gets `EPERM`, as on
+  Linux). There are no supplementary groups, and `umask` is
+  recorded and reported (starting at 022) but not yet applied to
+  file creation, where the host's mask still applies
 - Name and metadata syscalls: `mknodat`, `mkdirat`, `symlinkat`, `linkat`,
   `renameat`, `renameat2` (plain renames and `RENAME_NOREPLACE`;
   `RENAME_EXCHANGE` / `RENAME_WHITEOUT` are refused), `readlinkat`,
@@ -292,6 +302,21 @@ unprivileged caller:
 $ go run ./cmd/rish busybox sh -c 'mknod p p; ls -l p; mknod null c 1 3'
 prw-rw----    1 1000     1000             0 Dec 21 16:25 p
 mknod: null: Operation not permitted
+```
+
+Process identity works too — a musl program asking who it is,
+and the shell's `umask` builtin round-tripping through the
+`umask` syscall:
+
+```console
+$ go run ./cmd/rish ids-musl
+pid=1 ppid=0 uid=1000 euid=1000 gid=1000 egid=1000
+pgid=1 sid=1 groups=0
+umask old=022 newcheck=077
+setsid=-1 errno=Operation not permitted
+$ go run ./cmd/rish busybox sh -c 'umask; umask 077; umask'
+0022
+0077
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
