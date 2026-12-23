@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 21. What works:
+Day 22. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -54,9 +54,15 @@ Day 21. What works:
   pid 1 with parent 0, leader of its own process group and session;
   a forked child inherits the group and session, records its
   parent, and can `setsid` (a group leader gets `EPERM`, as on
-  Linux). There are no supplementary groups, and `umask` is
-  recorded and reported (starting at 022) but not yet applied to
-  file creation, where the host's mask still applies
+  Linux). There are no supplementary groups. `umask` (starting
+  at 022) is applied to file creation as the kernel applies it —
+  `mode & ~umask` over the permission bits for `openat` with
+  `O_CREAT`, `mkdirat`, `mknodat` and a unix socket's `bind` —
+  and the guest's mask decides alone: a file the guest creates
+  gets exactly those bits even though the host process has a
+  mask of its own, which the creation paths set aside with a
+  chmod on the new entry (an existing file opened with `O_CREAT`
+  keeps its mode, as on Linux)
 - Name and metadata syscalls: `mknodat`, `mkdirat`, `symlinkat`, `linkat`,
   `renameat`, `renameat2` (plain renames and `RENAME_NOREPLACE`;
   `RENAME_EXCHANGE` / `RENAME_WHITEOUT` are refused), `readlinkat`,
@@ -317,6 +323,19 @@ setsid=-1 errno=Operation not permitted
 $ go run ./cmd/rish busybox sh -c 'umask; umask 077; umask'
 0022
 0077
+```
+
+The mask shapes what the guest creates, too — files, directories
+and FIFOs alike, and with the mask cleared the full creation mode
+survives even under a host process whose own mask would cut it:
+
+```console
+$ go run ./cmd/rish busybox sh -c 'umask 077; echo hi > a.txt; mkdir d; mkfifo p; stat -c "%a %n" a.txt d p'
+600 a.txt
+700 d
+600 p
+$ go run ./cmd/rish busybox sh -c 'umask 000; echo hi > a.txt; stat -c %a a.txt'
+666
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
