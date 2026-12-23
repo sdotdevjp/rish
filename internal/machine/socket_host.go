@@ -4,6 +4,7 @@ package machine
 
 import (
 	"encoding/binary"
+	"os"
 	"syscall"
 )
 
@@ -208,6 +209,16 @@ func (m *Machine) bind(fd, addr, addrlen uint64) uint64 {
 	}
 	if err := syscall.Bind(d.sock.fd, sa); err != nil {
 		return sockErrnoRet(err)
+	}
+	if u, ok := sa.(*syscall.SockaddrUnix); ok && u.Name != "" && u.Name[0] != '@' {
+		// Binding a pathname unix socket creates a filesystem
+		// node whose mode the kernel sets to 0777 & ~umask. The
+		// host applied its own process umask instead; set the
+		// guest's result. An abstract socket (Name starts with
+		// '@' in Go's representation) has no node to chmod.
+		if err := os.Chmod(u.Name, os.FileMode(m.createMode(0o777))); err != nil {
+			return sockErrnoRet(err)
+		}
 	}
 	return 0
 }

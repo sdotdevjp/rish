@@ -73,11 +73,20 @@ func (m *Machine) mknodat(dirfd, pathAddr, mode, dev uint64) uint64 {
 		return ret
 	}
 	if mode&sIFMT == sIFIFO || mode&sIFMT == sIFSOCK {
-		return mknodSpecial(hostPath, mode)
+		// The type bits ride along; the permission bits carry
+		// the guest's umask, applied in mknodSpecial.
+		return mknodSpecial(hostPath, mode&sIFMT|m.createMode(mode))
 	}
+	perm := m.createMode(mode)
 	f, err := os.OpenFile(hostPath, os.O_RDWR|os.O_CREATE|os.O_EXCL,
-		os.FileMode(mode&0o7777))
+		os.FileMode(perm))
 	if err != nil {
+		return errnoRet(err)
+	}
+	// O_EXCL means this open created the file: undo the host
+	// process's own umask, as in openat.
+	if err := f.Chmod(os.FileMode(perm)); err != nil {
+		f.Close()
 		return errnoRet(err)
 	}
 	if err := f.Close(); err != nil {
@@ -101,7 +110,13 @@ func (m *Machine) mkdirat(dirfd, pathAddr, mode uint64) uint64 {
 	if ret != 0 {
 		return ret
 	}
-	if err := os.Mkdir(hostPath, os.FileMode(mode&0o7777)); err != nil {
+	perm := m.createMode(mode)
+	if err := os.Mkdir(hostPath, os.FileMode(perm)); err != nil {
+		return errnoRet(err)
+	}
+	// A successful mkdir always creates the entry: undo the host
+	// process's own umask, as in openat.
+	if err := os.Chmod(hostPath, os.FileMode(perm)); err != nil {
 		return errnoRet(err)
 	}
 	return 0

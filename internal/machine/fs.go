@@ -191,9 +191,31 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 		}
 		osFlags |= hostNoFollow
 	}
-	f, err := os.OpenFile(path, osFlags, os.FileMode(mode&0o7777))
+	perm := m.createMode(mode)
+	// With O_CREAT the mode only takes effect when the open
+	// creates the file, so record whether the target already
+	// exists (following a final symlink, as the open does): an
+	// existing file keeps its mode, a created one gets perm.
+	created := false
+	if flags&oCreat != 0 {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			created = true
+		}
+	}
+	f, err := os.OpenFile(path, osFlags, os.FileMode(perm))
 	if err != nil {
 		return errnoRet(err)
+	}
+	if created {
+		// The host applied its own process umask on top of perm;
+		// set the exact guest result, as the guest kernel would
+		// have created it. Execution is sequential, so nothing
+		// could have created the file between the check and the
+		// open except the open itself.
+		if err := f.Chmod(os.FileMode(perm)); err != nil {
+			f.Close()
+			return errnoRet(err)
+		}
 	}
 	m.fdsInit()
 	fd := uint64(3)

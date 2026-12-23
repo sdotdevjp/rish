@@ -24,8 +24,9 @@ package machine
 // is the state a process with an empty group set is in. umask is
 // recorded and reported (the shell's umask builtin round-trips
 // through it) and starts at 022, the conventional default. It is
-// not yet applied to file creation: creation modes pass to the
-// host unchanged, and the host applies its own mask.
+// applied to file creation through createMode (see fs.go): the
+// guest's mask, not the host process's, decides a new file's,
+// directory's or node's permission bits.
 
 // defaultUmask is the file creation mask the initial process
 // starts with.
@@ -114,4 +115,17 @@ func (m *Machine) umaskSys(mask uint64) uint64 {
 	old := m.umask
 	m.umask = mask & 0o777
 	return old
+}
+
+// createMode applies the guest's file creation mask to a mode a
+// creation syscall was given, as the kernel does for open(O_CREAT),
+// mkdir, mknod and a unix socket's bind: the result is
+// mode & ~umask over the permission and special bits (07777). The
+// mask itself only ever holds 0777 bits (umaskSys masks it), so
+// setuid, setgid and sticky bits in mode survive, as on Linux.
+// The file type bits of a mknod mode are outside 07777 and are
+// stripped here; callers that need them re-add them.
+func (m *Machine) createMode(mode uint64) uint64 {
+	m.identityInit()
+	return mode & 0o7777 &^ m.umask
 }
