@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 22. What works:
+Day 23. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -42,11 +42,30 @@ Day 22. What works:
 - A Linux initial stack (argc / argv / envp / auxv with AT_PHDR,
   AT_PAGESZ, AT_RANDOM, …) and the program break set from the image
 - Linux syscall layer (RISC-V ABI): `write`, `writev`, `read`, `readv`,
-  `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
-  `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`
-  (anonymous, bump-allocated), `munmap`, `mprotect`, `dup`, `dup3`,
+  `pread64`, `pwrite64`, `ioctl` (ENOTTY), `exit`, `exit_group`, `brk`,
+  `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`,
+  `munmap`, `msync`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
   `getpid` and the other id syscalls; anything else returns `-ENOSYS`
+- File-backed `mmap`: anonymous mappings come from a bump arena, as
+  before, and a mapping of a regular host file is populated from the
+  file at `mmap` time — the bytes from the offset, with the tail of
+  the last page past EOF reading as zero, as the kernel presents it.
+  The kernel's error rules are followed: a zero length or an
+  unaligned offset is `EINVAL`, a bad descriptor `EBADF`, a pipe,
+  socket or directory `ENODEV`, and a shared writable mapping on a
+  read-only descriptor (or a readable mapping on a write-only one)
+  `EACCES`. `MAP_FIXED` places the mapping at the guest's address,
+  replacing what it covers. Two simplifications come from the flat
+  memory: pages wholly past EOF read as zero instead of raising
+  `SIGBUS` (rish has no fault machinery), and a `MAP_SHARED`
+  mapping's writes reach the host file at `msync` or `munmap`, not
+  the moment they are made — clamped to the file's size, since the
+  kernel never extends a file from a mapping. A mapping keeps its
+  file description alive past `close`, as on Linux, `execve` drops
+  the old image's mappings, and `munmap` still does not reclaim the
+  arena. `pread64` / `pwrite64` do positioned I/O on host files and
+  answer `ESPIPE` for anything else
 - Process identity: `getppid`, `getpgid`, `getsid`, `setsid`,
   `setpgid`, `getgroups` and `umask`, on the corrected asm-generic
   numbering (173 is `getppid`, not `geteuid`; `getegid` is 177 and
@@ -336,6 +355,19 @@ $ go run ./cmd/rish busybox sh -c 'umask 077; echo hi > a.txt; mkdir d; mkfifo p
 600 p
 $ go run ./cmd/rish busybox sh -c 'umask 000; echo hi > a.txt; stat -c %a a.txt'
 666
+```
+
+File-backed `mmap` works too — a musl program mapping a file
+privately, then through a shared mapping whose writes land in the
+file at `msync` and again at `munmap`, after the descriptor is
+already closed:
+
+```console
+$ go run ./cmd/rish mmap-musl
+private: hello mmap world tail=0 0
+after msync: HELLO mmap world
+after munmap: byeLO mmap world
+size=16
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
