@@ -45,6 +45,8 @@ const (
 	SysWrite          = 64
 	SysReadv          = 65
 	SysWritev         = 66
+	SysPread64        = 67
+	SysPwrite64       = 68
 	SysPpoll          = 73
 	SysNanosleep      = 101
 	SysClockGettime   = 113
@@ -77,6 +79,7 @@ const (
 	SysExecve         = 221
 	SysMmap           = 222
 	SysMprotect       = 226
+	SysMsync          = 227
 	SysWait4          = 260
 	SysPrlimit64      = 261
 	SysRenameat2      = 276
@@ -124,6 +127,7 @@ type Machine struct {
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
+	mappings []*fileMapping
 	fds      map[uint64]*fileDesc
 
 	// Process state for clone/wait4. There is only ever one running
@@ -351,29 +355,6 @@ func (m *Machine) uname(addr uint64) uint64 {
 	return 0
 }
 
-const mapAnonymous = 0x20
-
-// mmap serves anonymous mappings from a bump arena in the upper half
-// of guest memory. File-backed mappings return ENODEV.
-func (m *Machine) mmap(addr, length, flags uint64) uint64 {
-	if flags&mapAnonymous == 0 {
-		return enodev
-	}
-	if length == 0 {
-		return einval
-	}
-	if m.mmapNext == 0 {
-		m.mmapNext = (m.Mem.Size() / 2) &^ 0xfff
-	}
-	start := m.mmapNext
-	end := start + (length+0xfff)&^0xfff
-	if end > m.Mem.Size() {
-		return enomem
-	}
-	m.mmapNext = end
-	return start
-}
-
 func (m *Machine) handleSyscall() {
 	n := m.CPU.Reg(17) // a7
 	if m.Trace {
@@ -385,6 +366,7 @@ func (m *Machine) handleSyscall() {
 	a2 := m.CPU.Reg(12)
 	a3 := m.CPU.Reg(13)
 	a4 := m.CPU.Reg(14)
+	a5 := m.CPU.Reg(15)
 	m.sigDelivered = false
 	var ret uint64
 	switch n {
@@ -490,6 +472,10 @@ func (m *Machine) handleSyscall() {
 		ret = m.writevFd(a0, a1, a2)
 	case SysReadv:
 		ret = m.readvFd(a0, a1, a2)
+	case SysPread64:
+		ret = m.pread(a0, a1, a2, a3, a4)
+	case SysPwrite64:
+		ret = m.pwrite(a0, a1, a2, a3, a4)
 	case SysPpoll:
 		ret = m.ppoll(a0, a1, a2)
 	case SysNanosleep:
@@ -549,9 +535,13 @@ func (m *Machine) handleSyscall() {
 	case SysUname:
 		ret = m.uname(a0)
 	case SysMmap:
-		ret = m.mmap(a0, a1, a3)
-	case SysMunmap, SysMprotect:
-		ret = 0 // memory is never unmapped or protected yet
+		ret = m.mmap(a0, a1, a2, a3, a4, a5)
+	case SysMunmap:
+		ret = m.munmap(a0, a1)
+	case SysMsync:
+		ret = m.msync(a0, a1, a2)
+	case SysMprotect:
+		ret = 0 // memory is never protected yet
 	case SysExit, SysExitGroup:
 		code := int(a0)
 		m.ExitCode = &code

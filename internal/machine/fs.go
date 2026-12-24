@@ -104,6 +104,7 @@ type fileDesc struct {
 	kind descKind
 	name string   // descStdin/descOutput: label fstat reports
 	file *os.File // descFile only
+	acc  int      // descFile only: open access mode, flags&0x3 (0=RDONLY, 1=WRONLY, 2=RDWR)
 	// guestPath is the resolved guest-absolute path this
 	// description was opened at (root mode only); a directory
 	// descriptor's relative opens and fchdir resolve against it.
@@ -222,7 +223,7 @@ func (m *Machine) openat(dirfd, pathAddr, flags, mode uint64) uint64 {
 	for m.fds[fd] != nil {
 		fd++
 	}
-	m.fds[fd] = &fileDesc{kind: descFile, file: f, refs: 1, guestPath: resolved}
+	m.fds[fd] = &fileDesc{kind: descFile, file: f, refs: 1, guestPath: resolved, acc: int(flags & 0x3)}
 	return fd
 }
 
@@ -647,6 +648,69 @@ func (m *Machine) readFd(fd, buf, count uint64) uint64 {
 }
 
 const epipe = ^uint64(31) // -32
+
+// pread implements pread64 (RISC-V 67): a read at an explicit
+// offset that leaves the descriptor's position alone. Only host
+// files have a position to read at; anything else is ESPIPE, as on
+// Linux. The offset arrives split across a3 (low) and a4 (high)
+// and is signed.
+func (m *Machine) pread(fd, buf, count, posLo, posHi uint64) uint64 {
+	d := m.desc(fd)
+	if d == nil || d.kind == descOutput || d.kind == descPipeWrite {
+		return ebadf
+	}
+	pos := int64(posLo | posHi<<32)
+	if pos < 0 {
+		return einval
+	}
+	if d.kind != descFile {
+		return espipe
+	}
+	tmp := make([]byte, count)
+	n, err := d.file.ReadAt(tmp, pos)
+	if n > 0 {
+		if err := m.Mem.WriteBytes(buf, tmp[:n]); err != nil {
+			return efault
+		}
+		return uint64(n)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return errnoRet(err)
+	}
+	return 0
+}
+
+// pwrite implements pwrite64 (RISC-V 68), pread's mirror: a write
+// at an explicit offset that leaves the descriptor's position
+// alone. A descriptor not open for writing is EBADF, as on Linux.
+func (m *Machine) pwrite(fd, buf, count, posLo, posHi uint64) uint64 {
+	d := m.desc(fd)
+	if d == nil || d.kind == descStdin || d.kind == descPipeRead {
+		return ebadf
+	}
+	pos := int64(posLo | posHi<<32)
+	if pos < 0 {
+		return einval
+	}
+	if d.kind != descFile {
+		return espipe
+	}
+	if d.acc == 0 {
+		return ebadf // not open for writing
+	}
+	tmp := make([]byte, count)
+	if err := m.Mem.ReadBytes(buf, tmp); err != nil {
+		return efault
+	}
+	n, err := d.file.WriteAt(tmp, pos)
+	if n > 0 {
+		return uint64(n)
+	}
+	if err != nil {
+		return errnoRet(err)
+	}
+	return 0
+}
 
 // writeFd writes count bytes from guest memory at buf to fd.
 func (m *Machine) writeFd(fd, buf, count uint64) uint64 {

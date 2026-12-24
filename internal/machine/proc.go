@@ -165,6 +165,14 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	savedCwd := m.cwd
 	savedSigMask, savedExitSig := m.sigMask, m.exitSig
 	savedSigPending, savedPendingFrom := m.sigPending, m.sigPendingFrom
+	// The child inherits the parent's mapping records on its own
+	// copy of the list; the records themselves are shared, so a
+	// child that munmaps an inherited mapping releases the parent's
+	// reference too — an approximation in the same spirit as the
+	// vfork one above, and harmless while the parent's descriptor
+	// keeps the description alive.
+	savedMappings := m.mappings
+	m.mappings = append([]*fileMapping(nil), savedMappings...)
 
 	// The child's descriptor table is a copy of the parent's whose
 	// entries refer to the same descriptions, as after a real fork.
@@ -222,6 +230,10 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 		m.zombies = map[uint64]uint64{}
 	}
 	m.zombies[childPid] = status
+
+	// The mappings the child created are written back and released
+	// before the parent's records (and memory) come back.
+	m.releaseMappingsExcept(savedMappings)
 
 	// Restore the parent.
 	*m.CPU = savedCPU
@@ -434,6 +446,10 @@ func (m *Machine) execve(pathAddr, argvAddr, envpAddr uint64) uint64 {
 	m.sigPending = 0
 	m.sigPendingFrom = [65]pendingInfo{}
 	m.exitSig = 0
+	// The old image's mappings are gone with it: write back the
+	// shared ones and release their descriptions before the memory
+	// is replaced (the descriptor table itself survives).
+	m.dropMappings()
 	m.Mem = mem
 	m.CPU = cpu.New(entry)
 	m.CPU.SetReg(2, sp)
