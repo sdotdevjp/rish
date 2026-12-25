@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 23. What works:
+Day 24. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -62,9 +62,15 @@ Day 23. What works:
   mapping's writes reach the host file at `msync` or `munmap`, not
   the moment they are made — clamped to the file's size, since the
   kernel never extends a file from a mapping. A mapping keeps its
-  file description alive past `close`, as on Linux, `execve` drops
-  the old image's mappings, and `munmap` still does not reclaim the
-  arena. `pread64` / `pwrite64` do positioned I/O on host files and
+  file description alive past `close`, as on Linux, and `execve`
+  drops the old image's mappings. `munmap` reclaims the arena: the
+  freed range goes on a free list that later mappings reuse (first
+  fit) before the bump cursor advances, with adjacent free ranges
+  coalesced. Only the part of a freed range that no surviving
+  mapping record overlaps becomes reusable — a partially unmapped
+  file mapping keeps its record, and its bytes must not be handed
+  to a new mapping whose writes the record's later write-back
+  would copy into the file. `pread64` / `pwrite64` do positioned I/O on host files and
   answer `ESPIPE` for anything else
 - Process identity: `getppid`, `getpgid`, `getsid`, `setsid`,
   `setpgid`, `getgroups` and `umask`, on the corrected asm-generic
@@ -368,6 +374,15 @@ private: hello mmap world tail=0 0
 after msync: HELLO mmap world
 after munmap: byeLO mmap world
 size=16
+```
+
+Unmapped memory is reusable, too — a musl program that maps and
+unmaps a 1 MiB anonymous range 64 times in a row (64 MiB in total,
+in an 8 MiB arena) gets the same address back every time:
+
+```console
+$ go run ./cmd/rish munmap-musl
+munmap loop ok: 64 x 1MiB, addr reused=1
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
