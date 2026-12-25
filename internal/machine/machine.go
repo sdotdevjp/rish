@@ -127,6 +127,7 @@ type Machine struct {
 	brk      uint64
 	brkBase  uint64 // the initial break; the guest cannot shrink below it
 	mmapNext uint64 // bump cursor for anonymous mmap, 0 = not started
+	mmapFree []mapRange
 	mappings []*fileMapping
 	fds      map[uint64]*fileDesc
 

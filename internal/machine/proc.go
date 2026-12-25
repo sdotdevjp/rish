@@ -159,6 +159,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	savedMem := m.Mem.Snapshot()
 	savedFds := m.fds
 	savedBrk, savedBrkBase, savedMmap := m.brk, m.brkBase, m.mmapNext
+	savedFree := append([]mapRange(nil), m.mmapFree...)
 	savedPid, savedChildren := m.pid, m.liveChildren
 	m.identityInit()
 	savedIdentity := [4]uint64{m.ppid, m.pgid, m.sid, m.umask}
@@ -240,6 +241,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	m.Mem.Restore(savedMem)
 	m.fds = savedFds
 	m.brk, m.brkBase, m.mmapNext = savedBrk, savedBrkBase, savedMmap
+	m.mmapFree = savedFree
 	m.pid = savedPid
 	m.ppid, m.pgid, m.sid, m.umask = savedIdentity[0], savedIdentity[1], savedIdentity[2], savedIdentity[3]
 	m.cwd = savedCwd
@@ -455,6 +457,7 @@ func (m *Machine) execve(pathAddr, argvAddr, envpAddr uint64) uint64 {
 	m.CPU.SetReg(2, sp)
 	m.SetBrk(info.Brk)
 	m.mmapNext = 0
+	m.mmapFree = nil
 	m.ExitCode = nil
 	return 0
 }

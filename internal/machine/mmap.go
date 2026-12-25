@@ -20,12 +20,17 @@ package machine
 // until then. MAP_PRIVATE mappings are never written back, as on
 // Linux.
 //
-// munmap writes back shared mappings and drops the mapping records
-// it fully covers, but it does not reclaim the arena: the bump
-// cursor never moves backwards, as before. A mapping record holds a
-// reference to its file description, so the host file stays open
-// while the mapping exists even if the guest closes the descriptor,
-// as on Linux.
+// munmap writes back shared mappings, drops the mapping records it
+// fully covers, and returns the freed arena range to a free list
+// that later mappings reuse before the bump cursor advances. Only
+// the part of a freed range that no surviving mapping record
+// overlaps becomes reusable: a partially unmapped file mapping
+// keeps its record (see unmapRange), and handing its bytes to a new
+// mapping would let the record's later write-back copy the new
+// mapping's bytes into the file. A mapping record holds a reference
+// to its file description, so the host file stays open while the
+// mapping exists even if the guest closes the descriptor, as on
+// Linux.
 
 const (
 	mapShared    = 0x01
@@ -54,12 +59,23 @@ func (m *Machine) arenaBase() uint64 {
 	return (m.Mem.Size() / 2) &^ pageMask
 }
 
+// mapRange is a guest address range [start, start+length).
+type mapRange struct {
+	start  uint64
+	length uint64
+}
+
+func (r mapRange) end() uint64 { return r.start + r.length }
+
 // allocMap reserves length (already page-rounded) bytes of guest
 // memory for a mapping and returns its start. With MAP_FIXED the
-// guest's address is used; otherwise the bump arena hands out a
-// fresh range. A fixed mapping inside the arena past the bump
-// cursor advances the cursor, so a later allocation cannot be
-// handed the same bytes.
+// guest's address is used, and the range is taken out of the free
+// list if it was there; otherwise a range freed by an earlier
+// munmap is reused first (first fit, lowest address first) and the
+// bump arena hands out a fresh range only when no free range fits.
+// A fixed mapping inside the arena past the bump cursor advances
+// the cursor, so a later allocation cannot be handed the same
+// bytes.
 func (m *Machine) allocMap(addr, length, flags uint64) (uint64, uint64) {
 	if flags&mapFixed != 0 {
 		if addr&pageMask != 0 {
@@ -72,7 +88,20 @@ func (m *Machine) allocMap(addr, length, flags uint64) (uint64, uint64) {
 		if addr >= m.arenaBase() && end > m.mmapNext {
 			m.mmapNext = end
 		}
+		m.occupyRange(addr, end)
 		return addr, 0
+	}
+	for i, r := range m.mmapFree {
+		if r.length < length {
+			continue
+		}
+		start := r.start
+		if r.length == length {
+			m.mmapFree = append(m.mmapFree[:i], m.mmapFree[i+1:]...)
+		} else {
+			m.mmapFree[i] = mapRange{start: r.start + length, length: r.length - length}
+		}
+		return start, 0
 	}
 	if m.mmapNext == 0 {
 		m.mmapNext = m.arenaBase()
@@ -84,6 +113,87 @@ func (m *Machine) allocMap(addr, length, flags uint64) (uint64, uint64) {
 	}
 	m.mmapNext = end
 	return start, 0
+}
+
+// occupyRange removes [lo, hi) from the free list: a MAP_FIXED
+// mapping now lives there.
+func (m *Machine) occupyRange(lo, hi uint64) {
+	var out []mapRange
+	for _, r := range m.mmapFree {
+		out = subtractRange(out, r, lo, hi)
+	}
+	m.mmapFree = out
+}
+
+// subtractRange appends the parts of r that lie outside [lo, hi)
+// to out (zero, one or two ranges).
+func subtractRange(out []mapRange, r mapRange, lo, hi uint64) []mapRange {
+	if hi <= r.start || r.end() <= lo {
+		return append(out, r)
+	}
+	if r.start < lo {
+		out = append(out, mapRange{start: r.start, length: lo - r.start})
+	}
+	if hi < r.end() {
+		out = append(out, mapRange{start: hi, length: r.end() - hi})
+	}
+	return out
+}
+
+// freeRange returns [lo, hi) to the free list for reuse by later
+// mappings. The range is clipped to the part of the arena the bump
+// cursor has already handed out — bytes past the cursor were never
+// mapped, and freeing them would let a later free-list allocation
+// and the bump cursor hand out the same bytes twice — and the parts
+// a surviving file-mapping record still overlaps stay occupied, as
+// the package comment describes. The list stays sorted by address
+// with adjacent ranges coalesced.
+func (m *Machine) freeRange(lo, hi uint64) {
+	if base := m.arenaBase(); lo < base {
+		lo = base
+	}
+	if hi > m.mmapNext {
+		hi = m.mmapNext
+	}
+	if lo >= hi {
+		return
+	}
+	parts := []mapRange{{start: lo, length: hi - lo}}
+	for _, mp := range m.mappings {
+		var next []mapRange
+		for _, p := range parts {
+			next = subtractRange(next, p, mp.start, mp.start+mp.length)
+		}
+		parts = next
+	}
+	for _, p := range parts {
+		m.insertFree(p)
+	}
+}
+
+// insertFree adds r to the free list, keeping it sorted by address
+// and merging r with any range it touches or overlaps.
+func (m *Machine) insertFree(r mapRange) {
+	lo, hi := r.start, r.end()
+	i := 0
+	for i < len(m.mmapFree) && m.mmapFree[i].end() < lo {
+		i++
+	}
+	j := i
+	for j < len(m.mmapFree) && m.mmapFree[j].start <= hi {
+		if m.mmapFree[j].start < lo {
+			lo = m.mmapFree[j].start
+		}
+		if m.mmapFree[j].end() > hi {
+			hi = m.mmapFree[j].end()
+		}
+		j++
+	}
+	out := make([]mapRange, 0, len(m.mmapFree)+1)
+	out = append(out, m.mmapFree[:i]...)
+	out = append(out, mapRange{start: lo, length: hi - lo})
+	out = append(out, m.mmapFree[j:]...)
+	m.mmapFree = out
 }
 
 func (m *Machine) mmap(addr, length, prot, flags, fd, offset uint64) uint64 {
@@ -233,6 +343,7 @@ func (m *Machine) munmap(addr, length uint64) uint64 {
 	}
 	rounded := (length + pageMask) &^ pageMask
 	m.unmapRange(addr, addr+rounded, true)
+	m.freeRange(addr, addr+rounded)
 	return 0
 }
 

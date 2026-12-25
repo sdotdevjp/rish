@@ -301,3 +301,137 @@ func TestMmapFixedReplaces(t *testing.T) {
 		t.Errorf("MAP_FIXED unaligned = %d, want EINVAL", int64(ret))
 	}
 }
+
+func TestMunmapReclaimsArena(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	anon := func(length uint64) uint64 {
+		base := m.mmapForTest(0, length, protRead|protWrite, mapPrivate|mapAnonymous, ^uint64(0), 0)
+		if int64(base) < 0 {
+			t.Fatalf("anonymous mmap(%d) = %d", length, int64(base))
+		}
+		return base
+	}
+	a := anon(8192)
+	b := anon(4096)
+	if b != a+8192 {
+		t.Fatalf("second mmap = %#x, want %#x (bump after the first)", b, a+8192)
+	}
+	if ret := m.munmap(a, 8192); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	// The freed range is reused before the bump cursor advances,
+	// split from its low end.
+	if c := anon(4096); c != a {
+		t.Errorf("mmap after munmap = %#x, want %#x (the freed range)", c, a)
+	}
+	if d := anon(4096); d != a+4096 {
+		t.Errorf("mmap = %#x, want %#x (the rest of the freed range)", d, a+4096)
+	}
+	// The free list is empty again: the next mapping comes from
+	// the bump cursor, past b.
+	if e := anon(4096); e != b+4096 {
+		t.Errorf("mmap = %#x, want %#x (bump cursor)", e, b+4096)
+	}
+	// A request too big for any free range does not split one:
+	// free a middle range, then ask for more than it holds.
+	if ret := m.munmap(b, 4096); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	if f := anon(8192); f != b+8192 {
+		t.Errorf("oversized mmap = %#x, want %#x (bump, free range untouched)", f, b+8192)
+	}
+	if g := anon(4096); g != b {
+		t.Errorf("mmap = %#x, want %#x (the free range, still intact)", g, b)
+	}
+}
+
+func TestMunmapCoalescesFreeRanges(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	anon := func(length uint64) uint64 {
+		base := m.mmapForTest(0, length, protRead|protWrite, mapPrivate|mapAnonymous, ^uint64(0), 0)
+		if int64(base) < 0 {
+			t.Fatalf("anonymous mmap(%d) = %d", length, int64(base))
+		}
+		return base
+	}
+	a := anon(4096)
+	b := anon(4096)
+	if ret := m.munmap(a, 4096); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	if ret := m.munmap(b, 4096); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	if len(m.mmapFree) != 1 {
+		t.Fatalf("free list = %v, want one coalesced range", m.mmapFree)
+	}
+	// The coalesced range serves a mapping as large as both
+	// originals together.
+	if c := anon(8192); c != a {
+		t.Errorf("mmap = %#x, want %#x (the coalesced range)", c, a)
+	}
+}
+
+func TestMunmapPartialFileMappingNotReused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.bin")
+	if err := os.WriteFile(path, []byte("0123456789abcdef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := New(0x10000, CodeAddr)
+	fd := openForTest(t, m, path, 0)
+
+	base := m.mmapForTest(0, 8192, protRead, mapPrivate, fd, 0)
+	if int64(base) < 0 {
+		t.Fatalf("mmap = %d", int64(base))
+	}
+	// Unmapping half leaves the mapping record in place, so that
+	// half must not be handed out again.
+	if ret := m.munmap(base, 4096); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	other := m.mmapForTest(0, 4096, protRead|protWrite, mapPrivate|mapAnonymous, ^uint64(0), 0)
+	if other == base {
+		t.Errorf("anonymous mmap reused %#x, which a surviving file mapping still covers", base)
+	}
+	// A whole-range munmap drops the record, and then the range
+	// is reusable.
+	if ret := m.munmap(base, 8192); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	if len(m.mappings) != 0 {
+		t.Fatalf("mappings = %d, want 0", len(m.mappings))
+	}
+	again := m.mmapForTest(0, 4096, protRead|protWrite, mapPrivate|mapAnonymous, ^uint64(0), 0)
+	if again != base {
+		t.Errorf("anonymous mmap = %#x, want %#x (the fully freed range)", again, base)
+	}
+}
+
+func TestMmapFixedOccupiesFreeRange(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	anon := func(addr, length, flags uint64) uint64 {
+		base := m.mmapForTest(addr, length, protRead|protWrite, flags, ^uint64(0), 0)
+		if int64(base) < 0 {
+			t.Fatalf("mmap = %d", int64(base))
+		}
+		return base
+	}
+	a := anon(0, 8192, mapPrivate|mapAnonymous)
+	if ret := m.munmap(a, 8192); ret != 0 {
+		t.Fatalf("munmap = %d", int64(ret))
+	}
+	// A fixed mapping placed in the middle of the free range
+	// splits it: the parts on either side stay reusable, the
+	// middle does not come back.
+	mid := anon(a+4096, 4096, mapPrivate|mapAnonymous|mapFixed)
+	if mid != a+4096 {
+		t.Fatalf("MAP_FIXED mmap = %#x, want %#x", mid, a+4096)
+	}
+	if got := anon(0, 4096, mapPrivate|mapAnonymous); got != a {
+		t.Errorf("mmap = %#x, want %#x (the free part before the fixed mapping)", got, a)
+	}
+	if got := anon(0, 4096, mapPrivate|mapAnonymous); got == mid {
+		t.Errorf("mmap reused the fixed mapping at %#x", mid)
+	}
+}
