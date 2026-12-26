@@ -10,11 +10,13 @@ package cpu
 // and the conversion rules (rounding modes, saturation on overflow,
 // NaN converting to the largest destination value).
 //
-// The rounding-mode field (rm) is honoured for conversions, with
-// rm=DYN reading the frm CSR. Arithmetic always runs as
-// round-to-nearest-even, and the accrued exception flags in fflags
-// are not set by execution (guests can still write them via CSR
-// instructions, which is all musl's fenv needs to run).
+// The rounding-mode field (rm) is honoured by arithmetic and by
+// conversions alike, with rm=DYN reading the frm CSR; a reserved
+// mode (5, 6, or a frm of 7 under DYN) is an illegal instruction.
+// Execution accrues the exception flags in fflags — NV, DZ, OF, UF
+// and NX as the spec defines them — through the exact rounding
+// engine in fp_exec.go. musl's fenv therefore observes real flags:
+// a guest can clear fflags, run 1.0/0.0, and read DZ back.
 
 import (
 	"errors"
@@ -37,7 +39,7 @@ const (
 	rmRDN = 2 // toward -inf
 	rmRUP = 3 // toward +inf
 	rmRMM = 4 // nearest, ties to maximum magnitude (away from zero)
-	rmDyn = 7 // dynamic: use frm (RNE here)
+	rmDyn = 7 // dynamic: use frm
 )
 
 var errBadRM = errors.New("reserved rounding mode")
@@ -76,53 +78,111 @@ func canon64(f float64) float64 {
 	return f
 }
 
+// operandS reads a single-precision operand and whether it is a
+// signaling NaN. An improperly boxed register reads as the canonical
+// (quiet) NaN, never a signaling one.
+func (c *CPU) operandS(rs uint) (float32, bool) {
+	reg := c.FRegs[rs]
+	boxed := uint32(reg>>32) == 0xffffffff
+	return f32(reg), boxed && isSNaN32(uint32(reg))
+}
+
+// operandD reads a double-precision operand and whether it is a
+// signaling NaN.
+func (c *CPU) operandD(rs uint) (float64, bool) {
+	reg := c.FRegs[rs]
+	return f64(reg), isSNaN64(reg)
+}
+
+// storeArith delivers a binary-arithmetic result to rd, raising its
+// flags and canonicalising a NaN result.
+func (c *CPU) storeArith(rd uint, single bool, res arithResult) {
+	c.raise(res.flags)
+	if single {
+		if res.nan {
+			c.FRegs[rd] = box32(math.Float32frombits(canonNaNF32))
+			return
+		}
+		c.FRegs[rd] = box32(float32(res.v))
+		return
+	}
+	if res.nan {
+		c.FRegs[rd] = canonNaNF64
+		return
+	}
+	c.FRegs[rd] = math.Float64bits(res.v)
+}
+
 // stepFP executes one OP-FP instruction (opcode 0x53). rd, rs1, rs2,
 // funct3 (the rounding mode for most operations) and funct7 come from
 // the decoder in cpu.go.
 func (c *CPU) stepFP(insn uint32, rd uint, funct3 uint32, rs1, rs2 uint, funct7 uint32) error {
-	// The dynamic rounding mode reads frm; a reserved frm value
-	// surfaces as an illegal instruction from the conversion
-	// helpers, which reject modes 5 and 6.
+	// The dynamic rounding mode reads frm; a reserved value surfaces
+	// as an illegal instruction from the operations that use rm.
 	rm := funct3
 	if rm == rmDyn {
 		rm = c.FRM
 	}
 	single := funct7&1 == 0 // in most funct7 groups, even is S and odd is D
+	bin := func(op byte) error {
+		if !validRM(rm) {
+			return illegal(c.PC, insn)
+		}
+		if single {
+			a, aS := c.operandS(rs1)
+			b, bS := c.operandS(rs2)
+			c.storeArith(rd, true, binaryArith(op, true, float64(a), float64(b), aS, bS, rm))
+		} else {
+			a, aS := c.operandD(rs1)
+			b, bS := c.operandD(rs2)
+			c.storeArith(rd, false, binaryArith(op, false, a, b, aS, bS, rm))
+		}
+		return nil
+	}
 	switch funct7 {
 	case 0x00, 0x01: // FADD
-		if single {
-			c.FRegs[rd] = box32(canon32(f32(c.FRegs[rs1]) + f32(c.FRegs[rs2])))
-		} else {
-			c.FRegs[rd] = math.Float64bits(canon64(f64(c.FRegs[rs1]) + f64(c.FRegs[rs2])))
-		}
+		return bin('+')
 	case 0x04, 0x05: // FSUB
-		if single {
-			c.FRegs[rd] = box32(canon32(f32(c.FRegs[rs1]) - f32(c.FRegs[rs2])))
-		} else {
-			c.FRegs[rd] = math.Float64bits(canon64(f64(c.FRegs[rs1]) - f64(c.FRegs[rs2])))
-		}
+		return bin('-')
 	case 0x08, 0x09: // FMUL
-		if single {
-			c.FRegs[rd] = box32(canon32(f32(c.FRegs[rs1]) * f32(c.FRegs[rs2])))
-		} else {
-			c.FRegs[rd] = math.Float64bits(canon64(f64(c.FRegs[rs1]) * f64(c.FRegs[rs2])))
-		}
-	case 0x0c, 0x0d: // FDIV (Go's IEEE division gives the spec's Inf/NaN cases)
-		if single {
-			c.FRegs[rd] = box32(canon32(f32(c.FRegs[rs1]) / f32(c.FRegs[rs2])))
-		} else {
-			c.FRegs[rd] = math.Float64bits(canon64(f64(c.FRegs[rs1]) / f64(c.FRegs[rs2])))
-		}
+		return bin('*')
+	case 0x0c, 0x0d: // FDIV
+		return bin('/')
 	case 0x2c, 0x2d: // FSQRT
 		if rs2 != 0 {
 			return illegal(c.PC, insn)
 		}
-		if single {
-			c.FRegs[rd] = box32(canon32(float32(math.Sqrt(float64(f32(c.FRegs[rs1]))))))
-		} else {
-			c.FRegs[rd] = math.Float64bits(canon64(math.Sqrt(f64(c.FRegs[rs1]))))
+		if !validRM(rm) {
+			return illegal(c.PC, insn)
 		}
-	case 0x10, 0x11: // FSGNJ / FSGNJN / FSGNJX: bit operations, no canonicalisation
+		var a float64
+		var aS bool
+		if single {
+			f, s := c.operandS(rs1)
+			a, aS = float64(f), s
+		} else {
+			a, aS = c.operandD(rs1)
+		}
+		res := arithResult{}
+		switch {
+		case aS:
+			res = arithResult{nan: true, flags: flagNV}
+		case math.IsNaN(a):
+			res = arithResult{nan: true}
+		case a < 0: // includes -Inf; -0 is not < 0 and keeps its sign below
+			res = arithResult{nan: true, flags: flagNV}
+		case a == 0 || math.IsInf(a, 0):
+			res = arithResult{v: a}
+		default:
+			cand := math.Sqrt(a)
+			if single {
+				cand = float64(float32(cand))
+			}
+			v, flags := sqrtRound(ratOf(a), cand, rm, single)
+			res = arithResult{v: v, flags: flags}
+		}
+		c.storeArith(rd, single, res)
+	case 0x10, 0x11: // FSGNJ / FSGNJN / FSGNJX: bit operations, no canonicalisation, no flags
 		switch funct3 {
 		case 0, 1, 2:
 		default:
@@ -140,62 +200,110 @@ func (c *CPU) stepFP(insn uint32, rd uint, funct3 uint32, rs1, rs2 uint, funct7 
 			return illegal(c.PC, insn)
 		}
 		if single {
-			r := minMax64(float64(f32(c.FRegs[rs1])), float64(f32(c.FRegs[rs2])), funct3 == 1)
+			a, aS := c.operandS(rs1)
+			b, bS := c.operandS(rs2)
+			if aS || bS {
+				c.raise(flagNV)
+			}
+			r := minMax64(float64(a), float64(b), funct3 == 1)
 			c.FRegs[rd] = box32(float32(r))
 		} else {
-			r := minMax64(f64(c.FRegs[rs1]), f64(c.FRegs[rs2]), funct3 == 1)
+			a, aS := c.operandD(rs1)
+			b, bS := c.operandD(rs2)
+			if aS || bS {
+				c.raise(flagNV)
+			}
+			r := minMax64(a, b, funct3 == 1)
 			c.FRegs[rd] = math.Float64bits(r)
 		}
 	case 0x20: // FCVT.S.D
 		if rs2 != 1 {
 			return illegal(c.PC, insn)
 		}
-		r, err := roundF64toF32(f64(c.FRegs[rs1]), rm)
-		if err != nil {
+		if !validRM(rm) {
 			return illegal(c.PC, insn)
 		}
-		c.FRegs[rd] = box32(r)
+		v, vS := c.operandD(rs1)
+		switch {
+		case vS:
+			c.raise(flagNV)
+			c.FRegs[rd] = box32(math.Float32frombits(canonNaNF32))
+		case math.IsNaN(v):
+			c.FRegs[rd] = box32(math.Float32frombits(canonNaNF32))
+		case math.IsInf(v, 0):
+			c.FRegs[rd] = box32(math.Float32frombits(float32InfBits(v)))
+		case v == 0:
+			c.FRegs[rd] = box32(math.Float32frombits(float32ZeroBits(v)))
+		default:
+			r, flags := roundRat(ratOf(v), rm, specS)
+			c.raise(flags)
+			c.FRegs[rd] = box32(float32(r))
+		}
 	case 0x21: // FCVT.D.S (widening is exact; a NaN becomes canonical)
 		if rs2 != 0 {
 			return illegal(c.PC, insn)
 		}
-		c.FRegs[rd] = math.Float64bits(canon64(float64(f32(c.FRegs[rs1]))))
+		f, fS := c.operandS(rs1)
+		if fS {
+			c.raise(flagNV)
+		}
+		c.FRegs[rd] = math.Float64bits(canon64(float64(f)))
 	case 0x50, 0x51: // FEQ (funct3=2) / FLT (1) / FLE (0), result to an integer register
 		if funct3 > 2 {
 			return illegal(c.PC, insn)
 		}
+		var a, b float64
+		var aS, bS bool
 		if single {
-			c.SetReg(rd, boolU64(fpCmp(float64(f32(c.FRegs[rs1])), float64(f32(c.FRegs[rs2])), funct3)))
+			fa, sa := c.operandS(rs1)
+			fb, sb := c.operandS(rs2)
+			a, b, aS, bS = float64(fa), float64(fb), sa, sb
 		} else {
-			c.SetReg(rd, boolU64(fpCmp(f64(c.FRegs[rs1]), f64(c.FRegs[rs2]), funct3)))
+			a, aS = c.operandD(rs1)
+			b, bS = c.operandD(rs2)
 		}
+		// FEQ is the quiet comparison: it signals NV only for a
+		// signaling NaN. FLT/FLE are signaling: any NaN raises NV.
+		if funct3 == 2 {
+			if aS || bS {
+				c.raise(flagNV)
+			}
+		} else if math.IsNaN(a) || math.IsNaN(b) {
+			c.raise(flagNV)
+		}
+		c.SetReg(rd, boolU64(fpCmp(a, b, funct3)))
 	case 0x60, 0x61: // FCVT to integer: rs2 selects W/WU/L/LU
 		var v float64
 		if single {
-			v = float64(f32(c.FRegs[rs1]))
+			f, _ := c.operandS(rs1)
+			v = float64(f)
 		} else {
-			v = f64(c.FRegs[rs1])
+			v, _ = c.operandD(rs1)
 		}
-		r, err := fcvtToInt(v, uint32(rs2), rm)
+		if !validRM(rm) {
+			return illegal(c.PC, insn)
+		}
+		r, flags, err := fcvtToInt(v, uint32(rs2), rm)
 		if err != nil {
 			return illegal(c.PC, insn)
 		}
+		c.raise(flags)
 		c.SetReg(rd, r)
 	case 0x68, 0x69: // FCVT from integer: rs2 selects W/WU/L/LU
 		if rs2 > 3 {
 			return illegal(c.PC, insn)
 		}
+		if !validRM(rm) {
+			return illegal(c.PC, insn)
+		}
+		exact := intRat(c.Reg(rs1), uint32(rs2))
 		if single {
-			r, err := fcvtFromInt32(c.Reg(rs1), uint32(rs2), rm)
-			if err != nil {
-				return illegal(c.PC, insn)
-			}
-			c.FRegs[rd] = box32(r)
+			r, flags := roundRat(exact, rm, specS)
+			c.raise(flags)
+			c.FRegs[rd] = box32(float32(r))
 		} else {
-			r, err := fcvtFromInt64(c.Reg(rs1), uint32(rs2), rm)
-			if err != nil {
-				return illegal(c.PC, insn)
-			}
+			r, flags := roundRat(exact, rm, specD)
+			c.raise(flags)
 			c.FRegs[rd] = math.Float64bits(r)
 		}
 	case 0x70, 0x71: // FMV.X (funct3=0) / FCLASS (funct3=1)
@@ -233,40 +341,104 @@ func (c *CPU) stepFP(insn uint32, rd uint, funct3 uint32, rs1, rs2 uint, funct7 
 	return nil
 }
 
+func float32InfBits(v float64) uint32 {
+	if v < 0 {
+		return 0xff800000
+	}
+	return 0x7f800000
+}
+
+func float32ZeroBits(v float64) uint32 {
+	if math.Signbit(v) {
+		return 0x80000000
+	}
+	return 0
+}
+
 // stepFMA executes the R4-format fused multiply-add opcodes: 0x43
 // FMADD, 0x47 FMSUB, 0x4b FNMSUB, 0x4f FNMADD. rs3 is insn[31:27] and
-// the format (00=S, 01=D) is insn[26:25].
+// the format (00=S, 01=D) is insn[26:25]. The product is not rounded
+// before the addition: the exact product-plus-addend is rounded
+// once, as the fused operation requires.
 func (c *CPU) stepFMA(insn uint32) error {
 	opcode := insn & 0x7f
 	rd := uint((insn >> 7) & 0x1f)
 	rs1 := uint((insn >> 15) & 0x1f)
 	rs2 := uint((insn >> 20) & 0x1f)
 	rs3 := uint((insn >> 27) & 0x1f)
+	rm := (insn >> 12) & 0x7
+	if rm == rmDyn {
+		rm = uint32(c.FRM)
+	}
+	if !validRM(rm) {
+		return illegal(c.PC, insn)
+	}
 	// FMADD +ab+c, FMSUB +ab-c, FNMSUB -ab+c, FNMADD -ab-c.
 	negProd := opcode == 0x4b || opcode == 0x4f
 	negAdd := opcode == 0x47 || opcode == 0x4f
+	var single bool
+	var a, b, d float64
+	var aS, bS, dS bool
 	switch (insn >> 25) & 0x3 {
-	case 0: // S: through float64 FMA (a float32 product is exact in float64)
-		a, b, d := float64(f32(c.FRegs[rs1])), float64(f32(c.FRegs[rs2])), float64(f32(c.FRegs[rs3]))
-		if negProd {
-			a = -a
-		}
-		if negAdd {
-			d = -d
-		}
-		c.FRegs[rd] = box32(canon32(float32(math.FMA(a, b, d))))
+	case 0: // S
+		single = true
+		fa, sa := c.operandS(rs1)
+		fb, sb := c.operandS(rs2)
+		fd, sd := c.operandS(rs3)
+		a, b, d, aS, bS, dS = float64(fa), float64(fb), float64(fd), sa, sb, sd
 	case 1: // D
-		a, b, d := f64(c.FRegs[rs1]), f64(c.FRegs[rs2]), f64(c.FRegs[rs3])
-		if negProd {
-			a = -a
-		}
-		if negAdd {
-			d = -d
-		}
-		c.FRegs[rd] = math.Float64bits(canon64(math.FMA(a, b, d)))
+		a, aS = c.operandD(rs1)
+		b, bS = c.operandD(rs2)
+		d, dS = c.operandD(rs3)
 	default:
 		return illegal(c.PC, insn)
 	}
+	res := arithResult{}
+	switch {
+	case aS || bS || dS:
+		res = arithResult{nan: true, flags: flagNV}
+	case math.IsNaN(a) || math.IsNaN(b) || math.IsNaN(d):
+		res = arithResult{nan: true}
+	default:
+		if negAdd {
+			d = -d
+		}
+		prodSign := math.Signbit(a) != math.Signbit(b)
+		if negProd {
+			prodSign = !prodSign
+		}
+		prodInf := math.IsInf(a, 0) || math.IsInf(b, 0)
+		prodZero := a == 0 || b == 0
+		switch {
+		case (math.IsInf(a, 0) && b == 0) || (math.IsInf(b, 0) && a == 0):
+			res = arithResult{nan: true, flags: flagNV} // Inf * 0
+		case prodInf && math.IsInf(d, 0) && prodSign != math.Signbit(d):
+			res = arithResult{nan: true, flags: flagNV} // Inf + -Inf
+		case prodInf:
+			res = arithResult{v: signedInf(prodSign)}
+		case math.IsInf(d, 0):
+			res = arithResult{v: signedInf(math.Signbit(d))}
+		case prodZero && d == 0:
+			if prodSign == math.Signbit(d) {
+				res = arithResult{v: signedZero(prodSign)}
+			} else {
+				res = arithResult{v: signedZero(rm == rmRDN)}
+			}
+		default:
+			exact := new(big.Rat).Mul(ratOf(a), ratOf(b))
+			if negProd {
+				exact.Neg(exact)
+			}
+			exact.Add(exact, ratOf(d))
+			if exact.Sign() == 0 {
+				res = arithResult{v: signedZero(rm == rmRDN)}
+			} else {
+				v, flags := roundRat(exact, rm, specFor(single))
+				res = arithResult{v: v, flags: flags}
+			}
+		}
+	}
+	c.storeArith(rd, single, res)
 	return nil
 }
 
@@ -405,7 +577,7 @@ func minMax64(a, b float64, isMax bool) float64 {
 // integer does before clamping.
 func roundToInt(v float64, rm uint32) (float64, error) {
 	switch rm {
-	case rmRNE, rmDyn:
+	case rmRNE:
 		return math.RoundToEven(v), nil
 	case rmRTZ:
 		return math.Trunc(v), nil
@@ -422,149 +594,101 @@ func roundToInt(v float64, rm uint32) (float64, error) {
 // fcvtToInt converts v to the integer destination rs2 selects (0=W,
 // 1=WU, 2=L, 3=LU), rounding per rm and saturating on overflow; a NaN
 // converts to the largest destination value. W/WU results are
-// sign-extended to 64 bits.
-func fcvtToInt(v float64, rs2, rm uint32) (uint64, error) {
+// sign-extended to 64 bits. The flags follow the spec: NV for a NaN
+// or an out-of-range result, NX when a finite in-range value loses
+// its fractional part to the rounding.
+func fcvtToInt(v float64, rs2, rm uint32) (uint64, uint32, error) {
+	if rs2 > 3 {
+		return 0, 0, errBadRM
+	}
+	if math.IsNaN(v) {
+		switch rs2 {
+		case 0, 2:
+			if rs2 == 0 {
+				return uint64(int64(math.MaxInt32)), flagNV, nil
+			}
+			return math.MaxInt64, flagNV, nil
+		case 1:
+			return 0xffffffffffffffff, flagNV, nil // MaxUint32, sign-extended
+		default:
+			return math.MaxUint64, flagNV, nil
+		}
+	}
 	r, err := roundToInt(v, rm)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	switch rs2 {
-	case 0: // W
-		if math.IsNaN(v) || r > math.MaxInt32 {
-			return uint64(int64(math.MaxInt32)), nil
+	out := func() bool {
+		switch rs2 {
+		case 0:
+			return r > math.MaxInt32 || r < math.MinInt32
+		case 1:
+			return r > math.MaxUint32 || r < 0
+		case 2:
+			return r >= 9223372036854775808.0 || r < -9223372036854775808.0
+		default:
+			return r >= 18446744073709551616.0 || r < 0
 		}
-		if r < math.MinInt32 {
-			return 0xffffffff80000000, nil // MinInt32, sign-extended
+	}()
+	if out {
+		switch rs2 {
+		case 0:
+			if r > math.MaxInt32 {
+				return uint64(int64(math.MaxInt32)), flagNV, nil
+			}
+			return 0xffffffff80000000, flagNV, nil
+		case 1:
+			if r > math.MaxUint32 {
+				return 0xffffffffffffffff, flagNV, nil
+			}
+			return 0, flagNV, nil
+		case 2:
+			if r >= 9223372036854775808.0 {
+				return math.MaxInt64, flagNV, nil
+			}
+			return 0x8000000000000000, flagNV, nil
+		default:
+			if r >= 18446744073709551616.0 {
+				return math.MaxUint64, flagNV, nil
+			}
+			return 0, flagNV, nil
 		}
-		return uint64(int64(int32(r))), nil
-	case 1: // WU
-		if math.IsNaN(v) || r > math.MaxUint32 {
-			return 0xffffffffffffffff, nil // MaxUint32, sign-extended
-		}
-		if r < 0 {
-			return 0, nil
-		}
-		return uint64(int64(int32(uint32(r)))), nil
-	case 2: // L
-		if math.IsNaN(v) || r >= 9223372036854775808.0 { // 2^63
-			return math.MaxInt64, nil
-		}
-		if r < -9223372036854775808.0 {
-			return 0x8000000000000000, nil // MinInt64
-		}
-		return uint64(int64(r)), nil
-	case 3: // LU
-		if math.IsNaN(v) || r >= 18446744073709551616.0 { // 2^64
-			return math.MaxUint64, nil
-		}
-		if r < 0 {
-			return 0, nil
-		}
-		return uint64(r), nil
 	}
-	return 0, errBadRM
-}
-
-// fcvtFromInt converts the integer in reg (read per the rs2 selector:
-// 0=W signed, 1=WU, 2=L signed, 3=LU) to a big.Float under rm. The
-// 128-bit precision keeps the value exact, so the final Float32 /
-// Float64 rounding is the only one.
-func fcvtFromInt(reg uint64, rs2, rm uint32) (*big.Float, error) {
-	var mode big.RoundingMode
-	switch rm {
-	case rmRNE, rmDyn:
-		mode = big.ToNearestEven
-	case rmRTZ:
-		mode = big.ToZero
-	case rmRDN:
-		mode = big.ToNegativeInf
-	case rmRUP:
-		mode = big.ToPositiveInf
-	case rmRMM:
-		mode = big.ToNearestAway
-	default:
-		return nil, errBadRM
+	var flags uint32
+	if r != v {
+		flags = flagNX
 	}
-	f := new(big.Float).SetPrec(128).SetMode(mode)
 	switch rs2 {
 	case 0:
-		f.SetInt64(int64(int32(reg)))
+		return uint64(int64(int32(r))), flags, nil
 	case 1:
-		f.SetUint64(uint64(uint32(reg)))
+		return uint64(int64(int32(uint32(r)))), flags, nil
 	case 2:
-		f.SetInt64(int64(reg))
-	case 3:
-		f.SetUint64(reg)
+		return uint64(int64(r)), flags, nil
+	default:
+		return uint64(r), flags, nil
 	}
-	return f, nil
 }
 
-func fcvtFromInt32(reg uint64, rs2, rm uint32) (float32, error) {
-	f, err := fcvtFromInt(reg, rs2, rm)
-	if err != nil {
-		return 0, err
+// intRat returns the exact integer in reg read per the rs2 selector
+// (0=W signed, 1=WU, 2=L signed, 3=LU), for FCVT from integer.
+func intRat(reg uint64, rs2 uint32) *big.Rat {
+	r := new(big.Rat)
+	switch rs2 {
+	case 0:
+		r.SetInt64(int64(int32(reg)))
+	case 1:
+		r.SetUint64(uint64(uint32(reg)))
+	case 2:
+		r.SetInt64(int64(reg))
+	default:
+		r.SetUint64(reg)
 	}
-	r, _ := f.Float32()
-	return r, nil
+	return r
 }
 
-func fcvtFromInt64(reg uint64, rs2, rm uint32) (float64, error) {
-	f, err := fcvtFromInt(reg, rs2, rm)
-	if err != nil {
-		return 0, err
-	}
-	r, _ := f.Float64()
-	return r, nil
-}
-
-// roundF64toF32 converts a double to a single under rm (FCVT.S.D).
-// Go's conversion rounds to nearest-even; the directed modes adjust
-// by one ulp when the conversion was inexact, and RMM differs from
-// RNE only on exact ties.
-func roundF64toF32(v float64, rm uint32) (float32, error) {
-	if math.IsNaN(v) {
-		return math.Float32frombits(canonNaNF32), nil
-	}
-	f := float32(v)
-	if math.IsInf(float64(f), 0) || float64(f) == v {
-		return f, nil // overflow keeps the RNE infinity; exact values are mode-independent
-	}
-	switch rm {
-	case rmRNE, rmDyn:
-		return f, nil
-	case rmRTZ:
-		if math.Abs(float64(f)) > math.Abs(v) {
-			return towardZero32(f), nil
-		}
-		return f, nil
-	case rmRDN:
-		if float64(f) > v {
-			return nextDown32(f), nil
-		}
-		return f, nil
-	case rmRUP:
-		if float64(f) < v {
-			return nextUp32(f), nil
-		}
-		return f, nil
-	case rmRMM:
-		var other float32
-		if float64(f) < v {
-			other = nextUp32(f)
-		} else {
-			other = nextDown32(f)
-		}
-		if v-float64(f) == float64(other)-v && math.Abs(float64(other)) > math.Abs(float64(f)) {
-			return other, nil // exact tie: take the larger magnitude
-		}
-		return f, nil
-	}
-	return 0, errBadRM
-}
-
-// nextUp32/nextDown32/towardZero32 step one ulp in the named
-// direction. They are only called on finite, nonzero-magnitude
-// results of an inexact conversion.
+// nextUp32/nextDown32 step one ulp in the named direction on a
+// finite float32 (used by the FSQRT correction in fp_exec.go).
 func nextUp32(f float32) float32 {
 	b := math.Float32bits(f)
 	if f > 0 {
@@ -574,14 +698,6 @@ func nextUp32(f float32) float32 {
 }
 
 func nextDown32(f float32) float32 {
-	b := math.Float32bits(f)
-	if f > 0 {
-		return math.Float32frombits(b - 1)
-	}
-	return math.Float32frombits(b + 1)
-}
-
-func towardZero32(f float32) float32 {
 	b := math.Float32bits(f)
 	if f > 0 {
 		return math.Float32frombits(b - 1)

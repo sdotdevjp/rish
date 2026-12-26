@@ -34,10 +34,10 @@ type CPU struct {
 	FRegs [32]uint64
 	PC    uint64
 	// The fcsr fields, kept separately as the frm and fflags CSRs
-	// present them. Execution never sets FFlags (the accrued
-	// exception flags are not tracked); guests can still write both
-	// through the CSR instructions, and FRM steers conversions that
-	// use the dynamic rounding mode.
+	// present them. Execution accrues the exception flags in
+	// FFlags (see fp_exec.go) and FRM steers every operation that
+	// uses the dynamic rounding mode; guests can also write both
+	// through the CSR instructions.
 	FRM    uint32
 	FFlags uint32
 	// LR/SC reservation. There is one hart, so a reservation is just
