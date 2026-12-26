@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 24. What works:
+Day 25. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -27,13 +27,25 @@ Day 24. What works:
   FMIN / FMAX, comparisons (FEQ / FLT / FLE), FCLASS, FMV between the
   integer and FP register files, and FCVT in every direction (S ↔ D,
   and to / from W / WU / L / LU) with the instruction's rounding mode
-  honoured for conversions. Single-precision results are NaN-boxed,
-  an improperly boxed single-precision operand reads as the canonical
-  NaN, and NaN results are the canonical NaN, as the spec requires.
-  The `fflags` / `frm` / `fcsr` CSRs exist — musl's fenv reads and
-  writes them, and `frm` steers conversions that use the dynamic
-  rounding mode — but arithmetic itself always rounds to
-  nearest-even and execution never sets the accrued exception flags
+  honoured by arithmetic and conversions alike. Single-precision
+  results are NaN-boxed, an improperly boxed single-precision
+  operand reads as the canonical NaN, and NaN results are the
+  canonical NaN, as the spec requires. The `fflags` / `frm` /
+  `fcsr` CSRs are live: `frm` steers every operation that uses the
+  dynamic rounding mode (a reserved mode — 5, 6, or a `frm` of 7
+  under DYN — is an illegal instruction), and execution accrues
+  the exception flags in `fflags`. The exact result of an
+  operation is formed as a rational number and rounded once to
+  the destination format, so the directed modes and
+  nearest-away are exact rather than adjustments of a
+  nearest-even result, inexactness is known exactly, and a fused
+  multiply-add rounds its exact product-plus-addend once.
+  Overflow, underflow, divide-by-zero and invalid follow
+  IEEE 754: an sNaN operand, `0/0`, `Inf - Inf`, `0 * Inf` and
+  `sqrt` of a negative raise NV, a finite nonzero divided by
+  zero raises DZ, FEQ signals NV only for an sNaN while FLT/FLE
+  signal it for any NaN, and an out-of-range or NaN float-to-int
+  conversion raises NV (an inexact one, NX) and saturates
 - Flat guest memory with checked load/store at every width
 - ELF64 loader for little-endian RISC-V, including `PT_INTERP`: the
   interpreter is loaded at its own bias and started first, with the
@@ -412,6 +424,29 @@ d: 4.75 2.25 4.38 2.80
 f: 1.25 5.00
 $ go run ./cmd/rish busybox awk 'BEGIN{print 3.5+1.25, 10/3, sqrt(2.25)}'
 4.75 3.33333 1.5
+```
+
+The floating-point environment works too — a musl program driving
+`fenv` sees the flags each operation raises, and `fesetround`
+steers arithmetic through the dynamic rounding mode (shown as
+result bits, since `%g` formatting does FP arithmetic of its own
+that the mode would disturb):
+
+```console
+$ go run ./cmd/rish fenv-musl
+1/0=inf
+div0: div0=1 inv=0 ovf=0 und=0 inx=0
+0/0 isnan=1
+invalid: div0=0 inv=1 ovf=0 und=0 inx=0
+1/3=0.33333333333333331
+inexact: div0=0 inv=0 ovf=0 und=0 inx=1
+ovf isinf=1
+overflow: div0=0 inv=0 ovf=1 und=0 inx=1
+und=0
+underflow: div0=0 inv=0 ovf=0 und=1 inx=1
+up bits: 3ff0000000000001
+down bits: bff0000000000001
+near bits: 3ff0000000000000
 ```
 
 `poll` works too, through `ppoll` — a musl program polling stdin,
