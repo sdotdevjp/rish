@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 25. What works:
+Day 26. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -58,7 +58,8 @@ Day 25. What works:
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`,
   `munmap`, `msync`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
-  `getpid` and the other id syscalls; anything else returns `-ENOSYS`
+  `getrandom`, `getpid` and the other id syscalls; anything else
+  returns `-ENOSYS`
 - File-backed `mmap`: anonymous mappings come from a bump arena, as
   before, and a mapping of a regular host file is populated from the
   file at `mmap` time — the bytes from the offset, with the tail of
@@ -395,6 +396,24 @@ in an 8 MiB arena) gets the same address back every time:
 ```console
 $ go run ./cmd/rish munmap-musl
 munmap loop ok: 64 x 1MiB, addr reused=1
+```
+
+Entropy works too — `getrandom` is served in full from the host's
+cryptographic random source, with the kernel's flag validation
+(an unknown flag bit, or `GRND_RANDOM` together with
+`GRND_INSECURE`, is `EINVAL`, and a zero length succeeds without
+touching memory). The flag distinctions are otherwise
+unobservable here: the host's entropy is always ready, so
+`GRND_NONBLOCK` never has an `EAGAIN` to report:
+
+```console
+$ go run ./cmd/rish gr-musl
+n=16 first=…
+n2=16 differ=1
+badflags=-1 errno=22
+len0=0 errno=0
+insecure=4 errno=0
+random+insecure=-1 errno=22
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
