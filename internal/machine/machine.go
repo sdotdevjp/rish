@@ -489,6 +489,8 @@ func (m *Machine) handleSyscall() {
 		ret = m.clockNanosleep(a0, a1, a2, a3)
 	case SysGettimeofday:
 		ret = m.gettimeofday(a0, a1)
+	case SysGetrandom:
+		ret = m.getrandom(a0, a1, a2)
 	case SysSocket:
 		ret = m.socket(a0, a1, a2)
 	case SysSocketpair:
