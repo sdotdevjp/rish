@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // syscall drives handleSyscall with the given a7 and arguments and
@@ -425,5 +426,125 @@ func TestStdinComesFromMachineStdin(t *testing.T) {
 	}
 	if n := m.syscallForTest(SysRead, 0, bufAddr, 4096, 0); n != 0 {
 		t.Errorf("second stdin read = %d, want EOF (0)", n)
+	}
+}
+func statField64(t *testing.T, m *Machine, off uint64) uint64 {
+	t.Helper()
+	v, err := m.Mem.ReadUint64(statAddr + off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func statField32(t *testing.T, m *Machine, off uint64) uint32 {
+	t.Helper()
+	v, err := m.Mem.ReadUint32(statAddr + off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// Two different files must report different, host-true st_ino and
+// st_dev values; a hard link must report the same inode as its
+// target with st_nlink counting both names, and st_atime must be
+// the file's access time rather than a copy of its mtime.
+func TestStatReportsHostIdentity(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	for _, p := range []string{a, b} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(dir, "a-link.txt")
+	if err := os.Link(a, link); err != nil {
+		t.Fatal(err)
+	}
+	// Give a an atime far from its mtime.
+	atime := time.Unix(1000000000, 123)
+	mtime := time.Unix(1500000000, 456)
+	if err := os.Chtimes(a, atime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	hostInfo, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex, ok := hostStat(hostInfo)
+	if !ok {
+		t.Skip("host stat structure unavailable")
+	}
+
+	m := New(0x10000, CodeAddr)
+	statPath := func(path string) {
+		t.Helper()
+		putPath(t, m, path)
+		if ret := m.syscallForTest(SysNewfstatat, atFDCWD, pathAddr, statAddr, 0); ret != 0 {
+			t.Fatalf("newfstatat %s = %d, want 0", path, int64(ret))
+		}
+	}
+	statPath(a)
+	if got := statField64(t, m, 0); got != ex.dev {
+		t.Errorf("st_dev = %d, want host %d", got, ex.dev)
+	}
+	if got := statField64(t, m, 8); got != ex.ino {
+		t.Errorf("st_ino = %d, want host %d", got, ex.ino)
+	}
+	if got := statField64(t, m, 32); got != ex.rdev {
+		t.Errorf("st_rdev = %d, want host %d", got, ex.rdev)
+	}
+	if got := statField32(t, m, 20); got != 2 {
+		t.Errorf("st_nlink = %d, want 2 (hard link)", got)
+	}
+	if got := statField64(t, m, 72); got != uint64(atime.Unix()) {
+		t.Errorf("st_atime = %d, want %d", got, atime.Unix())
+	}
+	if got := statField64(t, m, 80); got != uint64(atime.Nanosecond()) {
+		t.Errorf("st_atime nsec = %d, want %d", got, atime.Nanosecond())
+	}
+	if got := statField64(t, m, 88); got != uint64(mtime.Unix()) {
+		t.Errorf("st_mtime = %d, want %d", got, mtime.Unix())
+	}
+	if got := statField64(t, m, 104); got != uint64(ex.ctime.Unix()) {
+		t.Errorf("st_ctime = %d, want host %d", got, ex.ctime.Unix())
+	}
+	inoA := statField64(t, m, 8)
+	statPath(link)
+	if got := statField64(t, m, 8); got != inoA {
+		t.Errorf("hard link st_ino = %d, want same as target %d", got, inoA)
+	}
+	statPath(b)
+	if got := statField64(t, m, 8); got == inoA {
+		t.Errorf("different file reports same st_ino %d", got)
+	}
+	if got := statField32(t, m, 20); got != 1 {
+		t.Errorf("unlinked file st_nlink = %d, want 1", got)
+	}
+}
+
+// A device file's number belongs in st_rdev: stat of /dev/null
+// must carry the host's rdev, which is nonzero.
+func TestStatDeviceRdev(t *testing.T) {
+	info, err := os.Stat("/dev/null")
+	if err != nil {
+		t.Skip("/dev/null unavailable")
+	}
+	ex, ok := hostStat(info)
+	if !ok || ex.rdev == 0 {
+		t.Skip("host reports no rdev for /dev/null")
+	}
+	m := New(0x10000, CodeAddr)
+	putPath(t, m, "/dev/null")
+	if ret := m.syscallForTest(SysNewfstatat, atFDCWD, pathAddr, statAddr, 0); ret != 0 {
+		t.Fatalf("newfstatat /dev/null = %d, want 0", int64(ret))
+	}
+	if got := statField64(t, m, 32); got != ex.rdev {
+		t.Errorf("st_rdev = %d, want host %d", got, ex.rdev)
+	}
+	if mode := statField32(t, m, 16); mode&0o170000 != 0o020000 {
+		t.Errorf("st_mode = %#o, want S_IFCHR", mode)
 	}
 }

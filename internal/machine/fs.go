@@ -873,31 +873,68 @@ func guestMode(info os.FileInfo) uint32 {
 	return out
 }
 
+// statExtra carries the host stat fields the os.FileInfo interface
+// does not expose, extracted per host platform by hostStat (see
+// stat_linux.go and its siblings).
+type statExtra struct {
+	dev     uint64
+	ino     uint64
+	rdev    uint64
+	nlink   uint64
+	blksize int64
+	blocks  int64
+	atime   time.Time
+	ctime   time.Time
+}
+
 // writeStat fills the 128-byte asm-generic struct stat at addr.
+// The identity fields come from the host file behind info: st_dev,
+// st_ino and st_rdev are the host's values, so two names for one
+// file (a hard link, or the same file opened twice) agree with
+// each other and with the d_ino getdents64 reports, a device file
+// carries its device number in st_rdev, and st_nlink counts the
+// file's hard links. st_atime and st_ctime are the host's times
+// too. The synthetic infos (standard streams, pipes, sockets)
+// carry no host stat structure, so they keep the defaults: inode
+// 1, one link, no device. st_uid/st_gid stay the guest's 1000:
+// the guest's identity is rish's to choose, not the host
+// process's.
 func (m *Machine) writeStat(addr uint64, info os.FileInfo) uint64 {
 	buf := make([]byte, 128)
 	put64 := func(off int, v uint64) { binary.LittleEndian.PutUint64(buf[off:], v) }
 	put32 := func(off int, v uint32) { binary.LittleEndian.PutUint32(buf[off:], v) }
 	size := info.Size()
 	mtime := info.ModTime()
-	put64(8, 1) // st_ino: a single guest filesystem for now
+	atime, ctime := mtime, mtime
+	ino, nlink := uint64(1), uint64(1)
+	blksize, blocks := int64(4096), (size+511)/512
+	if info.IsDir() {
+		blocks = 0
+	}
+	if ex, ok := hostStat(info); ok {
+		put64(0, ex.dev) // st_dev
+		ino, nlink = ex.ino, ex.nlink
+		put64(32, ex.rdev) // st_rdev
+		if ex.blksize > 0 {
+			blksize = ex.blksize
+		}
+		blocks = ex.blocks
+		atime, ctime = ex.atime, ex.ctime
+	}
+	put64(8, ino) // st_ino
 	put32(16, guestMode(info))
-	put32(20, 1) // st_nlink
+	put32(20, uint32(nlink)) // st_nlink
 	put32(24, 1000)
 	put32(28, 1000)
 	put64(48, uint64(size)) // st_size
-	put32(56, 4096)         // st_blksize
-	if info.IsDir() {
-		put64(64, 0)
-	} else {
-		put64(64, uint64((size+511)/512)) // st_blocks, in 512-byte units
-	}
-	put64(72, uint64(mtime.Unix()))
-	put64(80, uint64(mtime.Nanosecond()))
+	put32(56, uint32(blksize))
+	put64(64, uint64(blocks)) // st_blocks, in 512-byte units
+	put64(72, uint64(atime.Unix()))
+	put64(80, uint64(atime.Nanosecond()))
 	put64(88, uint64(mtime.Unix()))
 	put64(96, uint64(mtime.Nanosecond()))
-	put64(104, uint64(mtime.Unix()))
-	put64(112, uint64(mtime.Nanosecond()))
+	put64(104, uint64(ctime.Unix()))
+	put64(112, uint64(ctime.Nanosecond()))
 	if err := m.Mem.WriteBytes(addr, buf); err != nil {
 		return efault
 	}
