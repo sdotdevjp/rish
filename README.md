@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 26. What works:
+Day 27. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -208,6 +208,16 @@ Day 26. What works:
   can replace any of them (BusyBox gzip puts its input file on
   stdin that way). Guest paths are passed through to the host for
   now, like the interpreter lookup
+- Real `stat` identity: `fstat` / `newfstatat` report the host
+  file's own `st_dev`, `st_ino` and `st_rdev`, its hard-link count
+  in `st_nlink`, its block size and block count, and its real
+  `st_atime` / `st_ctime` — before, every file claimed inode 1,
+  one link and the mtime for all three times. Two names for one
+  file now agree with each other and with the `d_ino` that
+  `getdents64` reports, and a device file carries its device
+  number. The synthetic standard-stream, pipe and socket infos
+  have no host file behind them and keep the old defaults;
+  `st_uid` / `st_gid` stay the guest's 1000
 - A guest rootfs (`--root DIR`): the directory becomes the guest's
   `/`. Every guest path — `openat`, `newfstatat`, `unlinkat`,
   `chdir`, `execve` and the `PT_INTERP` lookup — goes through one
@@ -396,6 +406,16 @@ in an 8 MiB arena) gets the same address back every time:
 ```console
 $ go run ./cmd/rish munmap-musl
 munmap loop ok: 64 x 1MiB, addr reused=1
+```
+
+Stat identity works too — a musl program stating a hard-linked
+pair and a device file reports exactly what the host reports:
+
+```console
+$ go run ./cmd/rish stat-musl /tmp/rishstat/a.txt /tmp/rishstat/b.txt /dev/null
+/tmp/rishstat/a.txt dev=90 ino=29 nlink=2 rdev=0 atime=…
+/tmp/rishstat/b.txt dev=90 ino=29 nlink=2 rdev=0 atime=…
+/dev/null dev=86 ino=4 nlink=1 rdev=259 atime=…
 ```
 
 Entropy works too — `getrandom` is served in full from the host's
