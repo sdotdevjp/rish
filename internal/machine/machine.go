@@ -24,6 +24,8 @@ const (
 	SysSymlinkat      = 36
 	SysLinkat         = 37
 	SysRenameat       = 38
+	SysStatfs         = 43
+	SysFstatfs        = 44
 	SysTruncate       = 45
 	SysFtruncate      = 46
 	SysFaccessat      = 48
@@ -523,6 +525,10 @@ func (m *Machine) handleSyscall() {
 		ret = m.sendmsg(a0, a1, a2)
 	case SysRecvmsg:
 		ret = m.recvmsg(a0, a1, a2)
+	case SysStatfs:
+		ret = m.statfs(a0, a1)
+	case SysFstatfs:
+		ret = m.fstatfs(a0, a1)
 	case SysNewfstatat:
 		ret = m.newfstatat(a0, a1, a2, a3)
 	case SysFstat:
