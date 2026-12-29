@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 27. What works:
+Day 28. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -58,8 +58,8 @@ Day 27. What works:
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`,
   `munmap`, `msync`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
-  `getrandom`, `getpid` and the other id syscalls; anything else
-  returns `-ENOSYS`
+  `statfs`, `fstatfs`, `getrandom`, `getpid` and the other id
+  syscalls; anything else returns `-ENOSYS`
 - File-backed `mmap`: anonymous mappings come from a bump arena, as
   before, and a mapping of a regular host file is populated from the
   file at `mmap` time — the bytes from the offset, with the tail of
@@ -218,6 +218,15 @@ Day 27. What works:
   number. The synthetic standard-stream, pipe and socket infos
   have no host file behind them and keep the old defaults;
   `st_uid` / `st_gid` stay the guest's 1000
+- Filesystem statistics: `statfs` / `fstatfs` report the host
+  filesystem behind a guest path or descriptor in the 120-byte
+  asm-generic `struct statfs` — the block and inode counts
+  BusyBox `df` prints, which before failed with `-ENOSYS` on
+  every mount point it probed. The synthetic descriptions still
+  answer, with their own filesystem magic and zero counts, as
+  the kernel does for a pipe or a socket; on the Web build the
+  calls return `-ENOSYS`, since there is no host filesystem to
+  ask
 - A guest rootfs (`--root DIR`): the directory becomes the guest's
   `/`. Every guest path — `openat`, `newfstatat`, `unlinkat`,
   `chdir`, `execve` and the `PT_INTERP` lookup — goes through one
@@ -416,6 +425,20 @@ $ go run ./cmd/rish stat-musl /tmp/rishstat/a.txt /tmp/rishstat/b.txt /dev/null
 /tmp/rishstat/a.txt dev=90 ino=29 nlink=2 rdev=0 atime=…
 /tmp/rishstat/b.txt dev=90 ino=29 nlink=2 rdev=0 atime=…
 /dev/null dev=86 ino=4 nlink=1 rdev=259 atime=…
+```
+
+Filesystem statistics work too — BusyBox `df` agrees with the
+host's own numbers for the same mount point:
+
+```console
+$ go run ./cmd/rish busybox df /tmp
+Filesystem           1K-blocks      Used Available Use% Mounted on
+tmpfs                   524288      9364    514924   2% /tmp
+$ go run ./cmd/rish statfs-musl
+statfs /tmp: type=1021994 bsize=4096 blocks>0=1 bavail>0=1 files>0=1 namelen=255 frsize=4096
+fstatfs agrees: type=1 blocks=1
+missing: r=-1 errno=2
+badfd: r=-1 errno=9
 ```
 
 Entropy works too — `getrandom` is served in full from the host's
