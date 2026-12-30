@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 28. What works:
+Day 29. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -58,7 +58,8 @@ Day 28. What works:
   `set_tid_address`, `set_robust_list`, `uname`, `prlimit64`, `mmap`,
   `munmap`, `msync`, `mprotect`, `dup`, `dup3`,
   `getdents64`, `pipe2`, `fcntl`, `getcwd`, `chdir`, `fchdir`,
-  `statfs`, `fstatfs`, `getrandom`, `getpid` and the other id
+  `statfs`, `fstatfs`, `getrandom`, `sched_getaffinity`,
+  `sched_setaffinity`, `getpid` and the other id
   syscalls; anything else returns `-ENOSYS`
 - File-backed `mmap`: anonymous mappings come from a bump arena, as
   before, and a mapping of a regular host file is populated from the
@@ -101,6 +102,18 @@ Day 28. What works:
   mask of its own, which the creation paths set aside with a
   chmod on the new entry (an existing file opened with `O_CREAT`
   keeps its mode, as on Linux)
+- CPU affinity: `sched_getaffinity` and `sched_setaffinity`. The
+  guest has exactly one CPU — one process runs on one emulated
+  processor — so the mask can only ever hold CPU 0, and the calls
+  follow the kernel's rules around its one-word cpumask: pid 0 (or
+  the caller's own pid) names the caller and anything else is
+  `ESRCH`, a `getaffinity` buffer smaller than the cpumask is
+  `EINVAL`, a successful `getaffinity` writes exactly the cpumask's
+  8 bytes and returns 8 (the raw return libc turns into 0), and a
+  `setaffinity` mask with no usable CPU in it — empty, or naming
+  only CPUs the guest does not have — is `EINVAL`. A forked child
+  inherits the mask. Before this, both calls returned `-ENOSYS`
+  and BusyBox `nproc` failed outright
 - Name and metadata syscalls: `mknodat`, `mkdirat`, `symlinkat`, `linkat`,
   `renameat`, `renameat2` (plain renames and `RENAME_NOREPLACE`;
   `RENAME_EXCHANGE` / `RENAME_WHITEOUT` are refused), `readlinkat`,
@@ -457,6 +470,22 @@ badflags=-1 errno=22
 len0=0 errno=0
 insecure=4 errno=0
 random+insecure=-1 errno=22
+```
+
+CPU affinity works too — a musl program asking for its mask, and
+BusyBox `nproc`, which asks `sched_getaffinity` before anything
+else and used to fail with `-ENOSYS`:
+
+```console
+$ go run ./cmd/rish aff-musl
+get ret=8 count=1 cpu0=1
+badpid ret=-1 errno=3
+short ret=-1 errno=22
+setempty ret=-1 errno=22
+setcpu0 ret=0 errno=0
+nproc=1
+$ go run ./cmd/rish busybox nproc
+1
 ```
 
 Setting `RISH_TRACE=1` logs every guest syscall to stderr.
