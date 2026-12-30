@@ -14,78 +14,80 @@ import (
 )
 
 const (
-	SysDup            = 23
-	SysDup3           = 24
-	SysFcntl          = 25
-	SysIoctl          = 29
-	SysMknodat        = 33
-	SysMkdirat        = 34
-	SysUnlinkat       = 35
-	SysSymlinkat      = 36
-	SysLinkat         = 37
-	SysRenameat       = 38
-	SysStatfs         = 43
-	SysFstatfs        = 44
-	SysTruncate       = 45
-	SysFtruncate      = 46
-	SysFaccessat      = 48
-	SysFchmod         = 52
-	SysFchmodat       = 53
-	SysFchownat       = 54
-	SysFchown         = 55
-	SysReadlinkat     = 78
-	SysUtimensat      = 88
-	SysGetcwd         = 17
-	SysChdir          = 49
-	SysFchdir         = 50
-	SysOpenat         = 56
-	SysClose          = 57
-	SysPipe2          = 59
-	SysGetdents64     = 61
-	SysLseek          = 62
-	SysRead           = 63
-	SysWrite          = 64
-	SysReadv          = 65
-	SysWritev         = 66
-	SysPread64        = 67
-	SysPwrite64       = 68
-	SysPpoll          = 73
-	SysNanosleep      = 101
-	SysClockGettime   = 113
-	SysClockGetres    = 114
-	SysClockNanosleep = 115
-	SysGettimeofday   = 169
-	SysNewfstatat     = 79
-	SysFstat          = 80
-	SysExit           = 93
-	SysExitGroup      = 94
-	SysSetTidAddress  = 96
-	SysSetRobustList  = 99
-	SysUname          = 160
-	SysSetpgid        = 154
-	SysGetpgid        = 155
-	SysGetsid         = 156
-	SysSetsid         = 157
-	SysGetgroups      = 158
-	SysUmask          = 166
-	SysGetpid         = 172
-	SysGetppid        = 173
-	SysGetuid         = 174
-	SysGeteuid        = 175
-	SysGetgid         = 176
-	SysGetegid        = 177
-	SysGettid         = 178
-	SysBrk            = 214
-	SysMunmap         = 215
-	SysClone          = 220
-	SysExecve         = 221
-	SysMmap           = 222
-	SysMprotect       = 226
-	SysMsync          = 227
-	SysWait4          = 260
-	SysPrlimit64      = 261
-	SysRenameat2      = 276
-	SysFchmodat2      = 452
+	SysDup              = 23
+	SysDup3             = 24
+	SysFcntl            = 25
+	SysIoctl            = 29
+	SysMknodat          = 33
+	SysMkdirat          = 34
+	SysUnlinkat         = 35
+	SysSymlinkat        = 36
+	SysLinkat           = 37
+	SysRenameat         = 38
+	SysStatfs           = 43
+	SysFstatfs          = 44
+	SysTruncate         = 45
+	SysFtruncate        = 46
+	SysFaccessat        = 48
+	SysFchmod           = 52
+	SysFchmodat         = 53
+	SysFchownat         = 54
+	SysFchown           = 55
+	SysReadlinkat       = 78
+	SysUtimensat        = 88
+	SysGetcwd           = 17
+	SysChdir            = 49
+	SysFchdir           = 50
+	SysOpenat           = 56
+	SysClose            = 57
+	SysPipe2            = 59
+	SysGetdents64       = 61
+	SysLseek            = 62
+	SysRead             = 63
+	SysWrite            = 64
+	SysReadv            = 65
+	SysWritev           = 66
+	SysPread64          = 67
+	SysPwrite64         = 68
+	SysPpoll            = 73
+	SysSchedSetaffinity = 122
+	SysSchedGetaffinity = 123
+	SysNanosleep        = 101
+	SysClockGettime     = 113
+	SysClockGetres      = 114
+	SysClockNanosleep   = 115
+	SysGettimeofday     = 169
+	SysNewfstatat       = 79
+	SysFstat            = 80
+	SysExit             = 93
+	SysExitGroup        = 94
+	SysSetTidAddress    = 96
+	SysSetRobustList    = 99
+	SysUname            = 160
+	SysSetpgid          = 154
+	SysGetpgid          = 155
+	SysGetsid           = 156
+	SysSetsid           = 157
+	SysGetgroups        = 158
+	SysUmask            = 166
+	SysGetpid           = 172
+	SysGetppid          = 173
+	SysGetuid           = 174
+	SysGeteuid          = 175
+	SysGetgid           = 176
+	SysGetegid          = 177
+	SysGettid           = 178
+	SysBrk              = 214
+	SysMunmap           = 215
+	SysClone            = 220
+	SysExecve           = 221
+	SysMmap             = 222
+	SysMprotect         = 226
+	SysMsync            = 227
+	SysWait4            = 260
+	SysPrlimit64        = 261
+	SysRenameat2        = 276
+	SysFchmodat2        = 452
 )
 
 // Negative errno values in two's-complement form, as a guest sees them
@@ -151,6 +153,7 @@ type Machine struct {
 	pgid         uint64 // process group id; 0 means not yet initialised
 	sid          uint64 // session id
 	umask        uint64 // file creation mask (see ids.go)
+	affinity     uint64 // CPU affinity mask (see affinity.go); 0 = unset
 	nextPid      uint64
 	liveChildren int // forked children not yet reaped by wait4
 	zombies      map[uint64]uint64
@@ -481,6 +484,10 @@ func (m *Machine) handleSyscall() {
 		ret = m.pwrite(a0, a1, a2, a3, a4)
 	case SysPpoll:
 		ret = m.ppoll(a0, a1, a2)
+	case SysSchedSetaffinity:
+		ret = m.schedSetaffinity(a0, a1, a2)
+	case SysSchedGetaffinity:
+		ret = m.schedGetaffinity(a0, a1, a2)
 	case SysNanosleep:
 		ret = m.nanosleep(a0, a1)
 	case SysClockGettime:

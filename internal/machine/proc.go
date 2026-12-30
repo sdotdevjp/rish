@@ -163,6 +163,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	savedPid, savedChildren := m.pid, m.liveChildren
 	m.identityInit()
 	savedIdentity := [4]uint64{m.ppid, m.pgid, m.sid, m.umask}
+	savedAffinity := m.affinity // the child inherits it (see affinity.go)
 	savedCwd := m.cwd
 	savedSigMask, savedExitSig := m.sigMask, m.exitSig
 	savedSigPending, savedPendingFrom := m.sigPending, m.sigPendingFrom
@@ -244,6 +245,7 @@ func (m *Machine) clone(flags, stack, ptid, tls, ctid uint64) uint64 {
 	m.mmapFree = savedFree
 	m.pid = savedPid
 	m.ppid, m.pgid, m.sid, m.umask = savedIdentity[0], savedIdentity[1], savedIdentity[2], savedIdentity[3]
+	m.affinity = savedAffinity
 	m.cwd = savedCwd
 	m.sigMask, m.exitSig = savedSigMask, savedExitSig
 	m.sigPending, m.sigPendingFrom = savedSigPending, savedPendingFrom
