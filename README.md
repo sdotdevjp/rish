@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 29. What works:
+Day 30. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -176,9 +176,22 @@ Day 29. What works:
   `ENOTTY`, and musl's `isatty` — a `TIOCGWINSZ` probe — correctly
   answers 0; claiming otherwise would flip buffer-fed programs
   into interactive behaviour the buffer cannot serve. Host files
-  and pipes are never a tty either. There is no line discipline
-  behind the state yet: no echo, editing or output post-processing,
-  and no job control — `tcsetattr` records the attributes
+  and pipes are never a tty either
+- A line discipline behind that terminal: input translation
+  (`IGNCR` / `ICRNL` / `INLCR`), canonical-mode editing — a read
+  never crosses a line boundary, `VERASE` / `VKILL` / `VWERASE`
+  edit the line being cooked, and `VEOF` delivers what precedes
+  it (a `VEOF` on an empty line is one zero-length read) — echo
+  (`ECHO` / `ECHOE` / `ECHOK` / `ECHOKE` / `ECHOCTL` / `ECHONL`,
+  with the visual erase for editing keys), and output
+  post-processing (`OPOST` with `ONLCR` turning NL into CR NL
+  and `OCRNL` turning CR into NL; the guest is still told its
+  own byte count). The end of the stdin buffer ends a canonical
+  line, since the buffer is all the input there will ever be.
+  What the discipline does not do: `ISIG` signal characters and
+  `IXON` flow control pass through as data, `ONOCR` / `ONLRET`
+  are not applied (they need a column position the captured
+  output does not track), and there is no job control
 - Sockets, host-backed: `socket`, `socketpair`, `bind`, `listen`,
   `accept`, `accept4`, `connect`, `getsockname`, `getpeername`,
   `sendto`, `recvfrom`, `sendmsg`, `recvmsg` (no control data),
@@ -572,6 +585,30 @@ winsz row=24 col=80
 $ go run ./cmd/rish tty-musl
 isatty in=0 out=0 err=0
 tcgetattr=err
+```
+
+The line discipline works too — a musl program reading with raw
+`read` calls under `--tty`, fed input that contains a DEL, a
+`^D` on an empty line, and (after it switches to raw mode) a
+`^D` as data. The first line shows the echo with its visual
+erase, every guest newline reaches the capture as CR NL, the
+`^D` on an empty line is the zero-length second read, and the
+raw read returns the `^D` and DEL as ordinary bytes (␈ in this
+transcript stands for one backspace byte, and each line ending
+shown is a CR NL pair):
+
+```console
+$ printf 'ab\177X\n\004hi\nw\004\177\n' | go run ./cmd/rish --tty ldterm-musl
+ab␈ ␈X
+[r1 n=3:aX
+]
+[r2 n=0:]
+hi
+[r3 n=3:hi
+]
+[raw n=4:w^D^?
+]
+done
 ```
 
 Sockets work too — a musl program that runs a TCP loopback
