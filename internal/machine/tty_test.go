@@ -181,3 +181,188 @@ func TestIoctlFilesAndPipesAreNotTTY(t *testing.T) {
 		t.Errorf("TIOCGWINSZ on pipe = %#x, want ENOTTY", got)
 	}
 }
+
+// readString performs one guest read on fd 0 and returns the bytes
+// it delivered ("" for a zero-length read / EOF).
+func readString(t *testing.T, m *Machine, count uint64) string {
+	t.Helper()
+	n := m.readFd(0, ttyAddr, count)
+	if int64(n) < 0 {
+		t.Fatalf("readFd = %#x, want a byte count", n)
+	}
+	buf := make([]byte, n)
+	if n > 0 {
+		if err := m.Mem.ReadBytes(ttyAddr, buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return string(buf)
+}
+
+func TestTTYCanonicalEraseKillAndWerase(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	// "ab" + DEL erases b, "c" -> "ac"; ^U kills "junk";
+	// "one two" + ^W erases "two", leaving "one " + "x".
+	m.Stdin = []byte("ab\x7fc\njunk\x15keep\none two\x17x\n")
+	if got := readString(t, m, 64); got != "ac\n" {
+		t.Errorf("line 1 = %q, want %q", got, "ac\n")
+	}
+	if got := readString(t, m, 64); got != "keep\n" {
+		t.Errorf("line 2 = %q, want %q", got, "keep\n")
+	}
+	if got := readString(t, m, 64); got != "one x\n" {
+		t.Errorf("line 3 = %q, want %q", got, "one x\n")
+	}
+	if got := readString(t, m, 64); got != "" {
+		t.Errorf("read at EOF = %q, want \"\"", got)
+	}
+}
+
+func TestTTYCanonicalShortReadsStayInLine(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	m.Stdin = []byte("hello\nbye\n")
+	if got := readString(t, m, 2); got != "he" {
+		t.Errorf("read 1 = %q, want \"he\"", got)
+	}
+	if got := readString(t, m, 2); got != "ll" {
+		t.Errorf("read 2 = %q, want \"ll\"", got)
+	}
+	if got := readString(t, m, 2); got != "o\n" {
+		t.Errorf("read 3 = %q, want \"o\\n\" (never crosses the line)", got)
+	}
+	if got := readString(t, m, 64); got != "bye\n" {
+		t.Errorf("read 4 = %q, want \"bye\\n\"", got)
+	}
+}
+
+func TestTTYCanonicalVEOF(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	// ^D after input delivers that input; ^D on an empty line is
+	// one zero-length read; input after it is a fresh line.
+	m.Stdin = []byte("ab\x04\x04cd\n")
+	if got := readString(t, m, 64); got != "ab" {
+		t.Errorf("read 1 = %q, want \"ab\"", got)
+	}
+	if got := readString(t, m, 64); got != "" {
+		t.Errorf("read 2 = %q, want \"\" (VEOF on empty line)", got)
+	}
+	if got := readString(t, m, 64); got != "cd\n" {
+		t.Errorf("read 3 = %q, want \"cd\\n\"", got)
+	}
+}
+
+func TestTTYInputTranslation(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	// Default termios has ICRNL: CR ends a line like NL.
+	m.Stdin = []byte("one\rtwo\r")
+	if got := readString(t, m, 64); got != "one\n" {
+		t.Errorf("ICRNL line 1 = %q, want \"one\\n\"", got)
+	}
+	if got := readString(t, m, 64); got != "two\n" {
+		t.Errorf("ICRNL line 2 = %q, want \"two\\n\"", got)
+	}
+
+	// IGNCR drops CR entirely (and wins over ICRNL, which stays
+	// set here): "a\rb" cooks as one line "ab".
+	m2 := New(0x10000, CodeAddr)
+	m2.Terminal = true
+	tty := m2.tty()
+	tty.iflag |= ttyIGNCR
+	m2.Stdin = []byte("a\rb\n")
+	if got := readString(t, m2, 64); got != "ab\n" {
+		t.Errorf("IGNCR line = %q, want \"ab\\n\"", got)
+	}
+}
+
+func TestTTYCanonicalEcho(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	// Echo shows the typed line, the visual erase for DEL, and
+	// the newline post-processed to CR NL by ONLCR.
+	m.Stdin = []byte("ab\x7fc\n")
+	if got := readString(t, m, 64); got != "ac\n" {
+		t.Fatalf("line = %q, want \"ac\\n\"", got)
+	}
+	if got := string(m.Output); got != "ab\b \bc\r\n" {
+		t.Errorf("echo = %q, want %q", got, "ab\b \bc\r\n")
+	}
+}
+
+func TestTTYRawModePassesBytesAndEchoesNothing(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	tty := m.tty()
+	tty.lflag &^= ttyICANON | ttyECHO
+	// In raw mode ^D and DEL are ordinary bytes, reads cross
+	// line boundaries, and nothing is echoed.
+	m.Stdin = []byte("a\x04\x7f\nb")
+	if got := readString(t, m, 3); got != "a\x04\x7f" {
+		t.Errorf("raw read 1 = %q, want %q", got, "a\x04\x7f")
+	}
+	if got := readString(t, m, 64); got != "\nb" {
+		t.Errorf("raw read 2 = %q, want \"\\nb\"", got)
+	}
+	if len(m.Output) != 0 {
+		t.Errorf("echo in raw mode = %q, want none", m.Output)
+	}
+}
+
+func TestTTYOutputPostProcessing(t *testing.T) {
+	write := func(t *testing.T, m *Machine, s string) {
+		t.Helper()
+		if err := m.Mem.WriteBytes(ttyAddr, []byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.writeFd(1, ttyAddr, uint64(len(s))); n != uint64(len(s)) {
+			t.Fatalf("writeFd = %d, want %d (guest byte count)", n, len(s))
+		}
+	}
+
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	// Default OPOST|ONLCR: NL expands to CR NL, a lone CR stays.
+	write(t, m, "a\nb\rc\n")
+	if got := string(m.Output); got != "a\r\nb\rc\r\n" {
+		t.Errorf("ONLCR output = %q, want %q", got, "a\r\nb\rc\r\n")
+	}
+
+	// With OCRNL instead of ONLCR, CR becomes NL and NL stays.
+	m2 := New(0x10000, CodeAddr)
+	m2.Terminal = true
+	m2.tty().oflag = ttyOPOST | ttyOCRNL
+	write(t, m2, "a\rb\n")
+	if got := string(m2.Output); got != "a\nb\n" {
+		t.Errorf("OCRNL output = %q, want %q", got, "a\nb\n")
+	}
+
+	// Without the terminal there is no post-processing at all.
+	m3 := New(0x10000, CodeAddr)
+	write(t, m3, "a\n")
+	if got := string(m3.Output); got != "a\n" {
+		t.Errorf("no-terminal output = %q, want %q", got, "a\n")
+	}
+}
+
+func TestTTYFlushClearsCookedLine(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	m.Stdin = []byte("hello\nrest\n")
+	// Cook the first line with a short read, then flush: the
+	// unread rest of the cooked line and all raw input go away.
+	if got := readString(t, m, 2); got != "he" {
+		t.Fatalf("read = %q, want \"he\"", got)
+	}
+	if got := m.ioctl(0, ioctlTCGETS, ttyAddr); got != 0 {
+		t.Fatalf("TCGETS = %#x, want 0", got)
+	}
+	if got := m.ioctl(0, ioctlTCSETSF, ttyAddr); got != 0 {
+		t.Fatalf("TCSETSF = %#x, want 0", got)
+	}
+	if got := readString(t, m, 64); got != "" {
+		t.Errorf("read after flush = %q, want \"\" (everything discarded)", got)
+	}
+}

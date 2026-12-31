@@ -21,13 +21,24 @@ import "encoding/binary"
 // an unhandled request on the terminal is ENOTTY, all as the
 // kernel answers.
 //
-// There is no line discipline behind the state: input is not
-// echoed, edited or cooked, output is not post-processed (no
-// ONLCR translation), and there is no job control. tcsetattr only
-// records the attributes, plus the two effects that are observable
-// in this model: TCSETS and TCSETSW are the same because writes
-// never pend, and TCSETSF also discards unread stdin, the flush it
-// names. Request numbers and layouts follow asm-generic: ioctl is
+// Behind the state sits a small line discipline (see the second
+// half of this file): input translation (IGNCR / ICRNL / INLCR),
+// canonical-mode editing (VERASE / VKILL / VWERASE / VEOF / VEOL),
+// echo (ECHO / ECHOE / ECHOK / ECHOKE / ECHOCTL / ECHONL) and
+// output post-processing (OPOST with ONLCR / OCRNL). What it does
+// not do: ISIG signal characters (VINTR / VQUIT / VSUSP pass
+// through as data — raising a signal would have to interrupt a
+// read the sequential model is already inside, and no program so
+// far asks for it), IXON flow control (VSTART / VSTOP pass
+// through; there is no output queue to stop), ONOCR / ONLRET
+// (they need a column position the captured output does not
+// track), VREPRINT / VDISCARD, and VTIME (the input buffer is
+// either present or at EOF, so a non-canonical read never waits).
+// tcsetattr records the attributes, plus the two effects that are
+// observable in this model: TCSETS and TCSETSW are the same
+// because writes never pend, and TCSETSF also discards unread
+// stdin, the flush it names. Request numbers and layouts follow
+// asm-generic: ioctl is
 // syscall 29, TCGETS 0x5401, TCSETS 0x5402, TCSETSW 0x5403,
 // TCSETSF 0x5404, TIOCGWINSZ 0x5413, TIOCSWINSZ 0x5414, the kernel
 // struct termios is 36 bytes (four tcflag_t, a c_line byte and
@@ -46,10 +57,13 @@ const (
 // termios flag values (asm-generic termbits), for the default
 // attributes below, which copy the kernel's tty_std_termios.
 const (
+	ttyINLCR   = 0x0040
+	ttyIGNCR   = 0x0080
 	ttyICRNL   = 0x0100
 	ttyIXON    = 0x0400
 	ttyOPOST   = 0x0001
 	ttyONLCR   = 0x0004
+	ttyOCRNL   = 0x0008
 	ttyB38400  = 0x000f
 	ttyCS8     = 0x0030
 	ttyCREAD   = 0x0080
@@ -59,9 +73,26 @@ const (
 	ttyECHO    = 0x0008
 	ttyECHOE   = 0x0010
 	ttyECHOK   = 0x0020
+	ttyECHONL  = 0x0040
 	ttyECHOCTL = 0x0200
 	ttyECHOKE  = 0x0800
 	ttyIEXTEN  = 0x8000
+)
+
+// Indices into c_cc (asm-generic termios).
+const (
+	ccVINTR   = 0
+	ccVQUIT   = 1
+	ccVERASE  = 2
+	ccVKILL   = 3
+	ccVEOF    = 4
+	ccVTIME   = 5
+	ccVMIN    = 6
+	ccVSTART  = 8
+	ccVSTOP   = 9
+	ccVSUSP   = 10
+	ccVEOL    = 11
+	ccVWERASE = 14
 )
 
 // ttyState is the shared state of the one virtual terminal.
@@ -71,6 +102,15 @@ type ttyState struct {
 	cc                         [19]byte
 	rows, cols                 uint16
 	xpixel, ypixel             uint16
+
+	// Line discipline input state: cooked holds canonical-mode
+	// bytes that have been edited and echoed but not yet read
+	// (a read smaller than the line leaves the rest here), and
+	// eofPending records that a VEOF on an empty line ended the
+	// last cook, so the next read returns 0 once before any
+	// further input is cooked.
+	cooked     []byte
+	eofPending bool
 }
 
 // defaultTTY returns the kernel's standard termios
@@ -173,10 +213,13 @@ func (m *Machine) ioctl(fd, req, arg uint64) uint64 {
 		t.setTermios(buf)
 		if req == ioctlTCSETSF {
 			// The flush: unread input on the terminal is
-			// discarded, which here is the stdin buffer.
+			// discarded, which here is the stdin buffer plus
+			// any cooked-but-unread canonical line.
 			if sd := m.desc(0); sd != nil && sd.kind == descStdin {
 				sd.pos = uint64(len(m.Stdin))
 			}
+			t.cooked = nil
+			t.eofPending = false
 		}
 		return 0
 	case ioctlTIOCGWINSZ:
@@ -201,4 +244,221 @@ func (m *Machine) ioctl(fd, req, arg uint64) uint64 {
 		return 0
 	}
 	return enotty
+}
+
+// --- Line discipline -------------------------------------------------
+//
+// The functions below run only while the terminal is enabled and
+// only on the terminal's own descriptors: readFd routes the stdin
+// description here, and writeFd routes output descriptions through
+// ttyOutput. Host files, pipes and sockets never pass through.
+
+// ttyOutput applies output post-processing to bytes headed for the
+// captured output: with OPOST clear the bytes pass unchanged; with
+// it set, ONLCR turns NL into CR NL and OCRNL turns CR into NL.
+// The transform is per byte and stateless, so it is safe across
+// the chunk boundaries of writeFd and writevFd.
+func (t *ttyState) ttyOutput(data []byte) []byte {
+	if t.oflag&ttyOPOST == 0 {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	for _, b := range data {
+		switch {
+		case b == '\n' && t.oflag&ttyONLCR != 0:
+			out = append(out, '\r', '\n')
+		case b == '\r' && t.oflag&ttyOCRNL != 0:
+			out = append(out, '\n')
+		default:
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// ttyEcho writes input echo to the captured output, through the
+// same post-processing guest output gets.
+func (m *Machine) ttyEcho(t *ttyState, data ...byte) {
+	m.Output = append(m.Output, t.ttyOutput(data)...)
+}
+
+// ttyEchoChar echoes one regular input byte: control characters
+// show in caret form under ECHOCTL (DEL as ^?), as the kernel
+// presents them; tab and newline echo as themselves.
+func (m *Machine) ttyEchoChar(t *ttyState, b byte) {
+	if t.lflag&ttyECHO == 0 {
+		return
+	}
+	if t.lflag&ttyECHOCTL != 0 && (b < 0x20 && b != '\t' && b != '\n' || b == 0x7f) {
+		m.ttyEcho(t, '^', b^0x40)
+		return
+	}
+	m.ttyEcho(t, b)
+}
+
+// ttyEchoErase echoes the removal of one character by an editing
+// key: a visual erase (BS SP BS) under ECHOE, the key itself
+// otherwise.
+func (m *Machine) ttyEchoErase(t *ttyState, key byte) {
+	if t.lflag&ttyECHO == 0 {
+		return
+	}
+	if t.lflag&ttyECHOE != 0 {
+		m.ttyEcho(t, '\b', ' ', '\b')
+		return
+	}
+	m.ttyEchoChar(t, key)
+}
+
+// translateInput applies the input flag translations to one raw
+// byte and reports whether the byte survives: IGNCR drops CR
+// outright (and wins over ICRNL), ICRNL turns a surviving CR into
+// NL, and INLCR turns NL into CR.
+func (t *ttyState) translateInput(b byte) (byte, bool) {
+	if b == '\r' {
+		if t.iflag&ttyIGNCR != 0 {
+			return 0, false
+		}
+		if t.iflag&ttyICRNL != 0 {
+			return '\n', true
+		}
+		return b, true
+	}
+	if b == '\n' && t.iflag&ttyINLCR != 0 {
+		return '\r', true
+	}
+	return b, true
+}
+
+// readTTY serves a read on the terminal's stdin description.
+func (m *Machine) readTTY(d *fileDesc, buf, count uint64) uint64 {
+	t := m.tty()
+	if t.lflag&ttyICANON != 0 {
+		return m.readTTYCanonical(d, t, buf, count)
+	}
+	// Non-canonical: bytes are available as they come. VMIN and
+	// VTIME have no wait to shape here — the buffer is present
+	// in full or exhausted — so a read takes what translation
+	// leaves of it, up to count, and 0 means EOF.
+	var out []byte
+	for d.pos < uint64(len(m.Stdin)) && uint64(len(out)) < count {
+		raw := m.Stdin[d.pos]
+		d.pos++
+		b, ok := t.translateInput(raw)
+		if !ok {
+			continue
+		}
+		out = append(out, b)
+		m.ttyEchoChar(t, b)
+	}
+	if len(out) == 0 {
+		return 0
+	}
+	if err := m.Mem.WriteBytes(buf, out); err != nil {
+		return efault
+	}
+	return uint64(len(out))
+}
+
+// readTTYCanonical serves a canonical-mode read: input is cooked
+// one line at a time (see cookLine), a read never crosses a line
+// boundary, and a short read leaves the rest of the line for the
+// next one.
+func (m *Machine) readTTYCanonical(d *fileDesc, t *ttyState, buf, count uint64) uint64 {
+	if len(t.cooked) == 0 {
+		if t.eofPending {
+			t.eofPending = false
+			return 0
+		}
+		m.cookLine(d, t)
+		if len(t.cooked) == 0 {
+			// Either the raw input is exhausted (EOF) or a
+			// VEOF on an empty line asked for a zero read.
+			t.eofPending = false
+			return 0
+		}
+	}
+	n := count
+	if uint64(len(t.cooked)) < n {
+		n = uint64(len(t.cooked))
+	}
+	if n == 0 {
+		return 0
+	}
+	if err := m.Mem.WriteBytes(buf, t.cooked[:n]); err != nil {
+		return efault
+	}
+	t.cooked = t.cooked[n:]
+	return n
+}
+
+// cookLine consumes raw stdin up to and including the next line
+// terminator (NL, VEOL, or VEOF), applying the editing characters
+// and echo as it goes, and leaves the finished line in t.cooked.
+// The end of the raw buffer also ends the line: the buffer is all
+// the input there will ever be, so a final unterminated line is
+// delivered rather than waited on forever. A VEOF on an empty
+// line leaves t.cooked empty and sets t.eofPending, which the
+// caller turns into one zero-length read; a VEOF after some input
+// delivers that input and is then forgotten, as on Linux.
+func (m *Machine) cookLine(d *fileDesc, t *ttyState) {
+	var line []byte
+	disabled := func(idx int) bool { return t.cc[idx] == 0 }
+	for d.pos < uint64(len(m.Stdin)) {
+		raw := m.Stdin[d.pos]
+		d.pos++
+		b, ok := t.translateInput(raw)
+		if !ok {
+			continue
+		}
+		switch {
+		case !disabled(ccVEOF) && b == t.cc[ccVEOF]:
+			if len(line) == 0 {
+				t.eofPending = true
+			}
+			t.cooked = append(t.cooked, line...)
+			return
+		case b == '\n' || !disabled(ccVEOL) && b == t.cc[ccVEOL]:
+			line = append(line, b)
+			if t.lflag&(ttyECHO|ttyECHONL) != 0 {
+				m.ttyEcho(t, '\n')
+			}
+			t.cooked = append(t.cooked, line...)
+			return
+		case !disabled(ccVERASE) && b == t.cc[ccVERASE]:
+			if len(line) > 0 {
+				line = line[:len(line)-1]
+				m.ttyEchoErase(t, b)
+			}
+		case !disabled(ccVKILL) && b == t.cc[ccVKILL]:
+			if t.lflag&ttyECHO != 0 {
+				switch {
+				case t.lflag&ttyECHOKE != 0:
+					for range line {
+						m.ttyEcho(t, '\b', ' ', '\b')
+					}
+				case t.lflag&ttyECHOK != 0:
+					m.ttyEcho(t, '\n')
+				default:
+					m.ttyEchoChar(t, b)
+				}
+			}
+			line = line[:0]
+		case t.lflag&ttyIEXTEN != 0 && !disabled(ccVWERASE) && b == t.cc[ccVWERASE]:
+			// Word erase: trailing blanks first, then the
+			// word itself (a run of non-blanks).
+			for len(line) > 0 && (line[len(line)-1] == ' ' || line[len(line)-1] == '\t') {
+				line = line[:len(line)-1]
+				m.ttyEchoErase(t, b)
+			}
+			for len(line) > 0 && line[len(line)-1] != ' ' && line[len(line)-1] != '\t' {
+				line = line[:len(line)-1]
+				m.ttyEchoErase(t, b)
+			}
+		default:
+			line = append(line, b)
+			m.ttyEchoChar(t, b)
+		}
+	}
+	t.cooked = append(t.cooked, line...)
 }
