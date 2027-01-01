@@ -619,7 +619,7 @@ func (m *Machine) readFd(fd, buf, count uint64) uint64 {
 		if m.Terminal {
 			// The terminal's line discipline cooks the
 			// input first (see tty.go).
-			return m.readTTY(d, buf, count)
+			return m.readTTY(fd, d, buf, count)
 		}
 		n := uint64(len(m.Stdin)) - d.pos
 		if count < n {
@@ -764,13 +764,14 @@ func (m *Machine) writeFd(fd, buf, count uint64) uint64 {
 		}
 		if d.kind == descOutput {
 			if m.Terminal {
-				// Output post-processing (ONLCR and
-				// friends, see tty.go); the count the
+				// Output post-processing and flow
+				// control (see tty.go); the count the
 				// guest is told is its own byte count,
-				// not the expanded one.
-				tmp = m.tty().ttyOutput(tmp)
+				// not the expanded or held one.
+				m.ttyEmit(m.tty(), tmp)
+			} else {
+				m.Output = append(m.Output, tmp...)
 			}
-			m.Output = append(m.Output, tmp...)
 		} else {
 			n, err := d.file.Write(tmp)
 			total += uint64(n)

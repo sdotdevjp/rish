@@ -93,6 +93,7 @@ const (
 // Negative errno values in two's-complement form, as a guest sees them
 // in a0 after a failed syscall.
 const (
+	eintr  = ^uint64(3)  // -4
 	ebadf  = ^uint64(8)  // -9
 	enomem = ^uint64(11) // -12
 	efault = ^uint64(13) // -14

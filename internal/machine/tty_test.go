@@ -366,3 +366,230 @@ func TestTTYFlushClearsCookedLine(t *testing.T) {
 		t.Errorf("read after flush = %q, want \"\" (everything discarded)", got)
 	}
 }
+
+// ttySigSetup returns a terminal machine mid-read-syscall: pc
+// just past the read ecall, a7 naming read, sp set, and the
+// given disposition installed for sig.
+func ttySigSetup(t *testing.T, sig int, a sigAction) *Machine {
+	t.Helper()
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	m.CPU.PC = 0x2000 // the instruction after the read ecall
+	m.CPU.SetReg(17, SysRead)
+	m.CPU.SetReg(2, 0x8000)
+	m.CPU.SetReg(10, 0)       // a0: the read's descriptor
+	m.CPU.SetReg(11, ttyAddr) // a1: the read's buffer
+	writeAction(t, m, ttyAddr+0x800, a)
+	if ret := m.rtSigaction(sig, ttyAddr+0x800, 0, 8); ret != 0 {
+		t.Fatalf("rtSigaction = %#x, want 0", ret)
+	}
+	return m
+}
+
+func TestTTYISIGIgnoredFlushesLineKeepsRest(t *testing.T) {
+	m := ttySigSetup(t, sigInt, sigAction{handler: sigIgn})
+	// ^C flushes the "ab" cooked before it; the input after it
+	// is a fresh line, as the kernel processes characters in
+	// order (measured on a host pty: the slave read returns
+	// "cd\n" for this input).
+	m.Stdin = []byte("ab\x03cd\n")
+	if got := readString(t, m, 64); got != "cd\n" {
+		t.Errorf("read = %q, want %q", got, "cd\n")
+	}
+	if got := string(m.Output); got != "ab^Ccd\r\n" {
+		t.Errorf("echo = %q, want %q", got, "ab^Ccd\r\n")
+	}
+	if m.ExitCode != nil {
+		t.Errorf("exit code = %d, want none (SIGINT ignored)", *m.ExitCode)
+	}
+}
+
+func TestTTYISIGDefaultTerminates(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	m.Stdin = []byte("ab\x03cd\n")
+	m.readFd(0, ttyAddr, 64)
+	if m.ExitCode == nil || *m.ExitCode != 128+sigInt {
+		t.Fatalf("exit code = %v, want %d (128+SIGINT)", m.ExitCode, 128+sigInt)
+	}
+	if m.exitSig != sigInt {
+		t.Errorf("exitSig = %d, want SIGINT", m.exitSig)
+	}
+}
+
+func TestTTYISIGHandlerInterruptsRead(t *testing.T) {
+	m := ttySigSetup(t, sigInt, sigAction{handler: 0x5000})
+	m.Stdin = []byte("ab\x03cd\n")
+	m.readFd(0, ttyAddr, 64)
+	if !m.sigDelivered {
+		t.Fatal("handler was not entered")
+	}
+	if m.CPU.PC != 0x5000 {
+		t.Fatalf("pc = %#x, want handler 0x5000", m.CPU.PC)
+	}
+	frame := m.CPU.Reg(2)
+	// siginfo: signo, then SI_KERNEL as the code at offset 8.
+	if v, _ := m.Mem.ReadUint32(frame); v != sigInt {
+		t.Errorf("si_signo = %d, want SIGINT", v)
+	}
+	if v, _ := m.Mem.ReadUint32(frame + 8); v != siCodeKernel {
+		t.Errorf("si_code = %#x, want SI_KERNEL (%#x)", v, siCodeKernel)
+	}
+	// The saved context resumes past the ecall with -EINTR.
+	mc := frame + sigUC + sigUCMctx
+	if v, _ := m.Mem.ReadUint64(mc); v != 0x2000 {
+		t.Errorf("saved pc = %#x, want 0x2000 (after the ecall)", v)
+	}
+	if v, _ := m.Mem.ReadUint64(mc + 10*8); v != eintr {
+		t.Errorf("saved a0 = %#x, want -EINTR (%#x)", v, eintr)
+	}
+}
+
+func TestTTYISIGRestartRearmsRead(t *testing.T) {
+	m := ttySigSetup(t, sigQuit, sigAction{handler: 0x5000, flags: saRestart})
+	m.Stdin = []byte("x\x1cy\n")
+	m.readFd(0, ttyAddr, 64)
+	if !m.sigDelivered {
+		t.Fatal("handler was not entered")
+	}
+	frame := m.CPU.Reg(2)
+	mc := frame + sigUC + sigUCMctx
+	// Under SA_RESTART the saved pc is the read ecall itself,
+	// so sigreturn re-executes the read, and the saved a0 is
+	// the read's own first argument (its descriptor).
+	if v, _ := m.Mem.ReadUint64(mc); v != 0x2000-4 {
+		t.Errorf("saved pc = %#x, want 0x1ffc (the read ecall)", v)
+	}
+	if v, _ := m.Mem.ReadUint64(mc + 10*8); v != 0 {
+		t.Errorf("saved a0 = %#x, want the read descriptor 0", v)
+	}
+}
+
+func TestTTYISIGBlockedPendsAndReadContinues(t *testing.T) {
+	m := ttySigSetup(t, sigInt, sigAction{handler: 0x5000})
+	m.sigMask |= sigBit(sigInt)
+	m.Stdin = []byte("ab\x03cd\n")
+	if got := readString(t, m, 64); got != "cd\n" {
+		t.Errorf("read = %q, want %q", got, "cd\n")
+	}
+	if m.sigDelivered {
+		t.Error("blocked signal was delivered")
+	}
+	if m.sigPending&sigBit(sigInt) == 0 {
+		t.Error("blocked signal is not pending")
+	}
+}
+
+func TestTTYISIGNoFlshKeepsLine(t *testing.T) {
+	m := ttySigSetup(t, sigInt, sigAction{handler: sigIgn})
+	m.tty().lflag |= ttyNOFLSH
+	m.Stdin = []byte("ab\x03cd\n")
+	if got := readString(t, m, 64); got != "abcd\n" {
+		t.Errorf("read = %q, want %q (NOFLSH keeps the line)", got, "abcd\n")
+	}
+}
+
+func TestTTYISIGDisabledPassesDataAndSuspIgnored(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	m.tty().lflag &^= ttyISIG
+	m.Stdin = []byte("a\x03b\n")
+	if got := readString(t, m, 64); got != "a\x03b\n" {
+		t.Errorf("ISIG off read = %q, want %q", got, "a\x03b\n")
+	}
+
+	// VSUSP raises SIGTSTP, whose default here is to be
+	// ignored (a stopped process could never be continued):
+	// the line before ^Z is flushed and the read goes on.
+	m2 := New(0x10000, CodeAddr)
+	m2.Terminal = true
+	m2.Stdin = []byte("ab\x1acd\n")
+	if got := readString(t, m2, 64); got != "cd\n" {
+		t.Errorf("^Z read = %q, want %q", got, "cd\n")
+	}
+	if m2.ExitCode != nil {
+		t.Errorf("exit code = %d, want none (SIGTSTP ignored)", *m2.ExitCode)
+	}
+}
+
+func TestTTYISIGRawModeInterrupts(t *testing.T) {
+	m := ttySigSetup(t, sigInt, sigAction{handler: 0x5000})
+	tty := m.tty()
+	tty.lflag &^= ttyICANON | ttyECHO
+	m.Stdin = []byte("\x03rest")
+	m.readFd(0, ttyAddr, 64)
+	if !m.sigDelivered || m.CPU.PC != 0x5000 {
+		t.Errorf("raw ^C: delivered=%v pc=%#x, want handler entered", m.sigDelivered, m.CPU.PC)
+	}
+}
+
+func TestTTYIXONHoldsAndReleasesOutput(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	write := func(s string) {
+		t.Helper()
+		if err := m.Mem.WriteBytes(ttyAddr, []byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.writeFd(1, ttyAddr, uint64(len(s))); n != uint64(len(s)) {
+			t.Fatalf("writeFd = %d, want %d (held output still counts)", n, len(s))
+		}
+	}
+	// ^S opens the first line's cook and stops output: the
+	// line's echo and a guest write are held. ^Q in the second
+	// line releases them, in order, before its own echo.
+	m.Stdin = []byte("\x13one\n\x11two\n")
+	if got := readString(t, m, 64); got != "one\n" {
+		t.Fatalf("read 1 = %q, want %q", got, "one\n")
+	}
+	write("W1")
+	if got := string(m.Output); got != "" {
+		t.Fatalf("output while stopped = %q, want held (empty)", got)
+	}
+	if got := readString(t, m, 64); got != "two\n" {
+		t.Fatalf("read 2 = %q, want %q", got, "two\n")
+	}
+	if got := string(m.Output); got != "one\r\nW1two\r\n" {
+		t.Errorf("output after ^Q = %q, want %q", got, "one\r\nW1two\r\n")
+	}
+	write("W2")
+	if got := string(m.Output); got != "one\r\nW1two\r\nW2" {
+		t.Errorf("output after restart = %q, want W2 appended", got)
+	}
+}
+
+func TestTTYIXONOffPassesControlChars(t *testing.T) {
+	m := New(0x10000, CodeAddr)
+	m.Terminal = true
+	tty := m.tty()
+	tty.lflag &^= ttyICANON | ttyECHO
+	tty.iflag &^= ttyIXON
+	m.Stdin = []byte("\x13\x11")
+	if got := readString(t, m, 64); got != "\x13\x11" {
+		t.Errorf("IXON off read = %q, want %q", got, "\x13\x11")
+	}
+}
+
+func TestTTYISIGFlushDropsHeldOutput(t *testing.T) {
+	m := ttySigSetup(t, sigInt, sigAction{handler: sigIgn})
+	m.Stdin = []byte("\x13one\n\x03\n\x11x\n")
+	if got := readString(t, m, 64); got != "one\n" {
+		t.Fatalf("read 1 = %q, want %q", got, "one\n")
+	}
+	if err := m.Mem.WriteBytes(ttyAddr, []byte("W1")); err != nil {
+		t.Fatal(err)
+	}
+	m.writeFd(1, ttyAddr, 2) // held behind VSTOP
+	// The ^C line: the flush drops the held echo and W1, the
+	// ignored signal lets the (empty) line complete.
+	if got := readString(t, m, 64); got != "\n" {
+		t.Fatalf("read 2 = %q, want %q", got, "\n")
+	}
+	if got := readString(t, m, 64); got != "x\n" {
+		t.Fatalf("read 3 = %q, want %q", got, "x\n")
+	}
+	// ^Q released nothing: only the post-flush echoes remain.
+	if got := string(m.Output); got != "^C\r\nx\r\n" {
+		t.Errorf("output = %q, want %q", got, "^C\r\nx\r\n")
+	}
+}

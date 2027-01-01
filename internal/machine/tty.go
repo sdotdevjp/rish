@@ -24,16 +24,23 @@ import "encoding/binary"
 // Behind the state sits a small line discipline (see the second
 // half of this file): input translation (IGNCR / ICRNL / INLCR),
 // canonical-mode editing (VERASE / VKILL / VWERASE / VEOF / VEOL),
-// echo (ECHO / ECHOE / ECHOK / ECHOKE / ECHOCTL / ECHONL) and
-// output post-processing (OPOST with ONLCR / OCRNL). What it does
-// not do: ISIG signal characters (VINTR / VQUIT / VSUSP pass
-// through as data — raising a signal would have to interrupt a
-// read the sequential model is already inside, and no program so
-// far asks for it), IXON flow control (VSTART / VSTOP pass
-// through; there is no output queue to stop), ONOCR / ONLRET
-// (they need a column position the captured output does not
-// track), VREPRINT / VDISCARD, and VTIME (the input buffer is
-// either present or at EOF, so a non-canonical read never waits).
+// echo (ECHO / ECHOE / ECHOK / ECHOKE / ECHOCTL / ECHONL), output
+// post-processing (OPOST with ONLCR / OCRNL), ISIG signal
+// characters (VINTR / VQUIT / VSUSP raise SIGINT / SIGQUIT /
+// SIGTSTP through the ordinary signal machinery, with the
+// kernel's flush of the input accumulated so far — input after
+// the character is untouched, as the kernel processes characters
+// in order — unless NOFLSH is set; a caught signal interrupts
+// the read with -EINTR after the handler runs, or restarts it
+// under SA_RESTART) and IXON flow control (VSTOP holds guest
+// output and echo in a queue the guest's writes still report as
+// written — a real terminal blocks the writer instead, which a
+// sequential model cannot do without deadlocking on the VSTART
+// that would never be read — and VSTART releases the queue).
+// What it does not do: ONOCR / ONLRET (they need a column
+// position the captured output does not track), VREPRINT /
+// VDISCARD, and VTIME (the input buffer is either present or at
+// EOF, so a non-canonical read never waits).
 // tcsetattr records the attributes, plus the two effects that are
 // observable in this model: TCSETS and TCSETSW are the same
 // because writes never pend, and TCSETSF also discards unread
@@ -77,6 +84,14 @@ const (
 	ttyECHOCTL = 0x0200
 	ttyECHOKE  = 0x0800
 	ttyIEXTEN  = 0x8000
+	ttyNOFLSH  = 0x0080
+)
+
+// Signals the ISIG characters raise (asm-generic numbering).
+const (
+	sigInt  = 2  // SIGINT, from VINTR
+	sigQuit = 3  // SIGQUIT, from VQUIT
+	sigTstp = 20 // SIGTSTP, from VSUSP
 )
 
 // Indices into c_cc (asm-generic termios).
@@ -111,6 +126,13 @@ type ttyState struct {
 	// further input is cooked.
 	cooked     []byte
 	eofPending bool
+
+	// IXON output state: stopped records that a VSTOP character
+	// has suspended output, and held queues the post-processed
+	// bytes (guest writes and echo alike) until a VSTART releases
+	// them into the captured output, in order.
+	stopped bool
+	held    []byte
 }
 
 // defaultTTY returns the kernel's standard termios
@@ -276,10 +298,33 @@ func (t *ttyState) ttyOutput(data []byte) []byte {
 	return out
 }
 
+// ttyEmit sends post-processed bytes toward the captured output:
+// while IXON flow control has output stopped they queue in
+// t.held instead, and ttyResume releases them.
+func (m *Machine) ttyEmit(t *ttyState, data []byte) {
+	data = t.ttyOutput(data)
+	if t.stopped {
+		t.held = append(t.held, data...)
+		return
+	}
+	m.Output = append(m.Output, data...)
+}
+
+// ttyResume releases output suspended by VSTOP: the held bytes
+// reach the captured output in the order they were written.
+func (m *Machine) ttyResume(t *ttyState) {
+	if !t.stopped {
+		return
+	}
+	t.stopped = false
+	m.Output = append(m.Output, t.held...)
+	t.held = nil
+}
+
 // ttyEcho writes input echo to the captured output, through the
-// same post-processing guest output gets.
+// same post-processing and flow control guest output gets.
 func (m *Machine) ttyEcho(t *ttyState, data ...byte) {
-	m.Output = append(m.Output, t.ttyOutput(data)...)
+	m.ttyEmit(t, data)
 }
 
 // ttyEchoChar echoes one regular input byte: control characters
@@ -330,11 +375,94 @@ func (t *ttyState) translateInput(b byte) (byte, bool) {
 	return b, true
 }
 
+// signalChar reports whether b is one of the ISIG signal
+// characters (VINTR / VQUIT / VSUSP, each disabled by a zero
+// c_cc entry) and which signal it raises. The check runs after
+// input translation and before the editing characters, as in
+// the kernel, so a byte a program assigned to two roles raises
+// the signal.
+func (t *ttyState) signalChar(b byte) (int, bool) {
+	if t.lflag&ttyISIG == 0 {
+		return 0, false
+	}
+	switch {
+	case t.cc[ccVINTR] != 0 && b == t.cc[ccVINTR]:
+		return sigInt, true
+	case t.cc[ccVQUIT] != 0 && b == t.cc[ccVQUIT]:
+		return sigQuit, true
+	case t.cc[ccVSUSP] != 0 && b == t.cc[ccVSUSP]:
+		return sigTstp, true
+	}
+	return 0, false
+}
+
+// flowChar applies IXON flow control to one input byte and
+// reports whether the byte was consumed by it: VSTOP suspends
+// output, VSTART releases what VSTOP held. With IXON clear, or
+// the c_cc entry zero, the characters are ordinary data.
+func (m *Machine) flowChar(t *ttyState, b byte) bool {
+	if t.iflag&ttyIXON == 0 {
+		return false
+	}
+	switch {
+	case t.cc[ccVSTOP] != 0 && b == t.cc[ccVSTOP]:
+		t.stopped = true
+		return true
+	case t.cc[ccVSTART] != 0 && b == t.cc[ccVSTART]:
+		m.ttyResume(t)
+		return true
+	}
+	return false
+}
+
+// ttySignalChar carries out one ISIG signal character: unless
+// NOFLSH is set, the input accumulated so far is flushed — the
+// cooked-but-unread bytes and the output held by flow control
+// are dropped, and the caller drops the line or read it was in
+// the middle of (flushed reports whether it must) — the
+// character is echoed in caret form, and the signal is
+// generated with SI_KERNEL through the ordinary machinery.
+// Input after the character is not touched: the kernel
+// processes characters in order, so a flush reaches only what
+// came before. abort reports that the read cannot continue:
+// the process died of the signal, or a handler was entered —
+// the interrupted context then resumes with -EINTR in a0, or,
+// under SA_RESTART on a plain read, with the read ecall itself
+// as the saved pc and the read's own fd in the saved a0, so
+// rt_sigreturn re-executes the read from the post-flush input. A blocked signal pends and an ignored
+// one is dropped, and the read goes on either way.
+func (m *Machine) ttySignalChar(t *ttyState, b byte, sig int, fd uint64) (abort, flushed bool) {
+	flushed = t.lflag&ttyNOFLSH == 0
+	if flushed {
+		t.cooked = nil
+		t.eofPending = false
+		t.held = nil
+	}
+	m.ttyEchoChar(t, b)
+	a := m.sigActions[sig]
+	if a.handler != sigDfl && a.handler != sigIgn && a.flags&saRestart != 0 &&
+		m.CPU.Reg(17) == SysRead {
+		// The frame saves the read ecall, not past it. If the
+		// signal is not delivered after all (blocked, so it
+		// pends), the pc goes back; a delivery has already
+		// replaced it with the handler address.
+		pc := m.CPU.PC
+		m.CPU.PC = pc - 4
+		m.sendSignal(sig, siCodeKernel, m.pidVal(), fd)
+		if m.CPU.PC == pc-4 {
+			m.CPU.PC = pc
+		}
+	} else {
+		m.sendSignal(sig, siCodeKernel, m.pidVal(), eintr)
+	}
+	return m.sigDelivered || m.ExitCode != nil, flushed
+}
+
 // readTTY serves a read on the terminal's stdin description.
-func (m *Machine) readTTY(d *fileDesc, buf, count uint64) uint64 {
+func (m *Machine) readTTY(fd uint64, d *fileDesc, buf, count uint64) uint64 {
 	t := m.tty()
 	if t.lflag&ttyICANON != 0 {
-		return m.readTTYCanonical(d, t, buf, count)
+		return m.readTTYCanonical(fd, d, t, buf, count)
 	}
 	// Non-canonical: bytes are available as they come. VMIN and
 	// VTIME have no wait to shape here — the buffer is present
@@ -346,6 +474,19 @@ func (m *Machine) readTTY(d *fileDesc, buf, count uint64) uint64 {
 		d.pos++
 		b, ok := t.translateInput(raw)
 		if !ok {
+			continue
+		}
+		if m.flowChar(t, b) {
+			continue
+		}
+		if sig, ok := t.signalChar(b); ok {
+			abort, flushed := m.ttySignalChar(t, b, sig, fd)
+			if abort {
+				return 0
+			}
+			if flushed {
+				out = out[:0]
+			}
 			continue
 		}
 		out = append(out, b)
@@ -364,13 +505,20 @@ func (m *Machine) readTTY(d *fileDesc, buf, count uint64) uint64 {
 // one line at a time (see cookLine), a read never crosses a line
 // boundary, and a short read leaves the rest of the line for the
 // next one.
-func (m *Machine) readTTYCanonical(d *fileDesc, t *ttyState, buf, count uint64) uint64 {
+func (m *Machine) readTTYCanonical(fd uint64, d *fileDesc, t *ttyState, buf, count uint64) uint64 {
 	if len(t.cooked) == 0 {
 		if t.eofPending {
 			t.eofPending = false
 			return 0
 		}
-		m.cookLine(d, t)
+		if m.cookLine(d, t, fd) {
+			// A signal character aborted the cook: the
+			// process died, or a handler was entered and
+			// the interrupted context resumes with the
+			// value ttySignalChar arranged (or re-executes
+			// the read under SA_RESTART).
+			return 0
+		}
 		if len(t.cooked) == 0 {
 			// Either the raw input is exhausted (EOF) or a
 			// VEOF on an empty line asked for a zero read.
@@ -400,8 +548,11 @@ func (m *Machine) readTTYCanonical(d *fileDesc, t *ttyState, buf, count uint64) 
 // delivered rather than waited on forever. A VEOF on an empty
 // line leaves t.cooked empty and sets t.eofPending, which the
 // caller turns into one zero-length read; a VEOF after some input
-// delivers that input and is then forgotten, as on Linux.
-func (m *Machine) cookLine(d *fileDesc, t *ttyState) {
+// delivers that input and is then forgotten, as on Linux. The
+// return value reports that a signal character aborted the cook
+// (see ttySignalChar); a signal that is blocked or ignored only
+// flushes the line being cooked, unless NOFLSH kept it.
+func (m *Machine) cookLine(d *fileDesc, t *ttyState, fd uint64) (abort bool) {
 	var line []byte
 	disabled := func(idx int) bool { return t.cc[idx] == 0 }
 	for d.pos < uint64(len(m.Stdin)) {
@@ -409,6 +560,19 @@ func (m *Machine) cookLine(d *fileDesc, t *ttyState) {
 		d.pos++
 		b, ok := t.translateInput(raw)
 		if !ok {
+			continue
+		}
+		if m.flowChar(t, b) {
+			continue
+		}
+		if sig, ok := t.signalChar(b); ok {
+			abort, flushed := m.ttySignalChar(t, b, sig, fd)
+			if abort {
+				return true
+			}
+			if flushed {
+				line = line[:0]
+			}
 			continue
 		}
 		switch {
@@ -461,4 +625,5 @@ func (m *Machine) cookLine(d *fileDesc, t *ttyState) {
 		}
 	}
 	t.cooked = append(t.cooked, line...)
+	return false
 }
