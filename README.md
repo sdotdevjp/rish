@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 30. What works:
+Day 31. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -188,10 +188,29 @@ Day 30. What works:
   and `OCRNL` turning CR into NL; the guest is still told its
   own byte count). The end of the stdin buffer ends a canonical
   line, since the buffer is all the input there will ever be.
-  What the discipline does not do: `ISIG` signal characters and
-  `IXON` flow control pass through as data, `ONOCR` / `ONLRET`
-  are not applied (they need a column position the captured
-  output does not track), and there is no job control
+  Signal characters (`ISIG`): `VINTR` / `VQUIT` / `VSUSP` raise
+  `SIGINT` / `SIGQUIT` / `SIGTSTP` through the ordinary signal
+  machinery with `SI_KERNEL`, in canonical and raw mode alike.
+  The character is echoed in caret form and never reaches the
+  line; unless `NOFLSH` is set, the input accumulated before it
+  is flushed — the line being cooked and any cooked-but-unread
+  bytes are dropped, and so is output held by flow control —
+  while input after the character is untouched, since the
+  kernel processes characters in order (measured on a host
+  terminal: `ab^Ccd` reads back as `cd`). A caught signal
+  interrupts the read: the handler runs first and the
+  interrupted context resumes with `-EINTR`, or, under
+  `SA_RESTART`, with the read itself re-executed from the
+  post-flush input; a blocked signal pends and an ignored one
+  is dropped, and the read goes on either way. Flow control
+  (`IXON`): `VSTOP` holds guest output and echo in a queue —
+  writes still report their full count, where a real terminal
+  would block the writer, which a sequential model cannot do
+  without deadlocking on the `VSTART` that would never be
+  read — and `VSTART` releases the queue in order. What the
+  discipline still does not do: `ONOCR` / `ONLRET` are not
+  applied (they need a column position the captured output
+  does not track), and there is no job control
 - Sockets, host-backed: `socket`, `socketpair`, `bind`, `listen`,
   `accept`, `accept4`, `connect`, `getsockname`, `getpeername`,
   `sendto`, `recvfrom`, `sendmsg`, `recvmsg` (no control data),
@@ -609,6 +628,45 @@ hi
 [raw n=4:w^D^?
 ]
 done
+```
+
+Signal characters work too — a musl program with a `SIGINT`
+handler installed without `SA_RESTART`, a `SIGQUIT` handler
+with it, and the default `SIGTSTP`, fed a `^C` in its first
+read, a `^Z` in its second and a `^\` in its third. The `^C`
+flushes `ab` and the read fails with `EINTR` once the handler
+has run, the `^Z` flushes `cd` and is ignored, and the `^\`
+handler runs while its read restarts and returns what follows
+(each line ending shown is a CR NL pair):
+
+```console
+$ printf 'ab\003cd\032ef\nx\034y\n' | go run ./cmd/rish --tty ttysig-musl
+ab^CINT
+[r1 err errno=4]
+cd^Zef
+[r2 n=3:ef
+]
+x^\QUIT
+y
+[r3 n=2:y
+]
+[r4 n=0:]
+done
+```
+
+Flow control works too — a musl program (echo off, so the
+transcript stays readable) whose first read is opened by a
+`^S`: its report of that read is held until the `^Q` opening
+the second read releases it, ahead of the second report:
+
+```console
+$ printf '\023one\n\021two\n' | go run ./cmd/rish --tty ttyixon-musl
+start
+[r1 n=4:one
+]
+[r2 n=4:two
+]
+end
 ```
 
 Sockets work too — a musl program that runs a TCP loopback
