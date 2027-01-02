@@ -25,7 +25,8 @@ import "encoding/binary"
 // half of this file): input translation (IGNCR / ICRNL / INLCR),
 // canonical-mode editing (VERASE / VKILL / VWERASE / VEOF / VEOL),
 // echo (ECHO / ECHOE / ECHOK / ECHOKE / ECHOCTL / ECHONL), output
-// post-processing (OPOST with ONLCR / OCRNL), ISIG signal
+// post-processing (OPOST with ONLCR / OCRNL, and ONOCR /
+// ONLRET driven by a tracked output column), ISIG signal
 // characters (VINTR / VQUIT / VSUSP raise SIGINT / SIGQUIT /
 // SIGTSTP through the ordinary signal machinery, with the
 // kernel's flush of the input accumulated so far — input after
@@ -37,10 +38,10 @@ import "encoding/binary"
 // written — a real terminal blocks the writer instead, which a
 // sequential model cannot do without deadlocking on the VSTART
 // that would never be read — and VSTART releases the queue).
-// What it does not do: ONOCR / ONLRET (they need a column
-// position the captured output does not track), VREPRINT /
-// VDISCARD, and VTIME (the input buffer is either present or at
-// EOF, so a non-canonical read never waits).
+// What it does not do: VREPRINT / VDISCARD (VDISCARD is not
+// supported under Linux at all, per the termios man page), and
+// VTIME (the input buffer is either present or at EOF, so a
+// non-canonical read never waits).
 // tcsetattr records the attributes, plus the two effects that are
 // observable in this model: TCSETS and TCSETSW are the same
 // because writes never pend, and TCSETSF also discards unread
@@ -71,6 +72,8 @@ const (
 	ttyOPOST   = 0x0001
 	ttyONLCR   = 0x0004
 	ttyOCRNL   = 0x0008
+	ttyONOCR   = 0x0010
+	ttyONLRET  = 0x0020
 	ttyB38400  = 0x000f
 	ttyCS8     = 0x0030
 	ttyCREAD   = 0x0080
@@ -133,6 +136,14 @@ type ttyState struct {
 	// them into the captured output, in order.
 	stopped bool
 	held    []byte
+
+	// Output column: the kernel's idea of the current output
+	// column, advanced by post-processing as bytes are emitted
+	// (held bytes included: they are processed in order, so the
+	// column they leave behind is the column their release will
+	// show). It drives ONOCR (no CR at column 0) and is reset by
+	// CR and, under ONLRET, by NL.
+	column int
 }
 
 // defaultTTY returns the kernel's standard termios
@@ -277,22 +288,70 @@ func (m *Machine) ioctl(fd, req, arg uint64) uint64 {
 
 // ttyOutput applies output post-processing to bytes headed for the
 // captured output: with OPOST clear the bytes pass unchanged; with
-// it set, ONLCR turns NL into CR NL and OCRNL turns CR into NL.
-// The transform is per byte and stateless, so it is safe across
-// the chunk boundaries of writeFd and writevFd.
+// it set, ONLCR turns NL into CR NL, OCRNL turns CR into NL, ONOCR
+// drops a CR at column 0, and ONLRET makes NL reset the column as
+// CR does. The transform is per byte, but it carries the output
+// column in t across calls, so it is safe across the chunk
+// boundaries of writeFd and writevFd. Column tracking follows the
+// kernel: a printable byte advances by one (bytes, not runes —
+// only the zero / non-zero distinction and the tab stops are
+// observable through ONOCR), a tab advances to the next multiple
+// of eight, a backspace steps back one (never below zero), other
+// control bytes do not move, CR resets to zero, and NL resets
+// only when it emitted a CR through ONLCR or when ONLRET is set —
+// a bare NL otherwise leaves the column where it was, which is
+// the staircase effect ONLRET exists to cure. A CR that OCRNL
+// turns into NL is an NL for column purposes, not a CR.
 func (t *ttyState) ttyOutput(data []byte) []byte {
 	if t.oflag&ttyOPOST == 0 {
 		return data
 	}
 	out := make([]byte, 0, len(data))
 	for _, b := range data {
-		switch {
-		case b == '\n' && t.oflag&ttyONLCR != 0:
-			out = append(out, '\r', '\n')
-		case b == '\r' && t.oflag&ttyOCRNL != 0:
+		switch b {
+		case '\r':
+			if t.oflag&ttyOCRNL != 0 {
+				out = append(out, '\n')
+				if t.oflag&ttyONLRET != 0 {
+					t.column = 0
+				}
+				continue
+			}
+			if t.oflag&ttyONOCR != 0 && t.column == 0 {
+				continue
+			}
+			out = append(out, '\r')
+			t.column = 0
+		case '\n':
+			if t.oflag&ttyONLCR != 0 {
+				// The CR ONLCR inserts is itself subject
+				// to ONOCR: at column 0 it is dropped,
+				// and the column is 0 either way after
+				// it, as it is after the NL.
+				if t.oflag&ttyONOCR == 0 || t.column != 0 {
+					out = append(out, '\r')
+				}
+				out = append(out, '\n')
+				t.column = 0
+				continue
+			}
 			out = append(out, '\n')
+			if t.oflag&ttyONLRET != 0 {
+				t.column = 0
+			}
+		case '\t':
+			out = append(out, b)
+			t.column = (t.column | 7) + 1
+		case '\b':
+			out = append(out, b)
+			if t.column > 0 {
+				t.column--
+			}
 		default:
 			out = append(out, b)
+			if b >= 0x20 && b != 0x7f {
+				t.column++
+			}
 		}
 	}
 	return out

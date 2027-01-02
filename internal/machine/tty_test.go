@@ -347,6 +347,81 @@ func TestTTYOutputPostProcessing(t *testing.T) {
 	}
 }
 
+func TestTTYOutputONOCRAndONLRET(t *testing.T) {
+	write := func(t *testing.T, m *Machine, s string) {
+		t.Helper()
+		if err := m.Mem.WriteBytes(ttyAddr, []byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		if n := m.writeFd(1, ttyAddr, uint64(len(s))); n != uint64(len(s)) {
+			t.Fatalf("writeFd = %d, want %d (guest byte count)", n, len(s))
+		}
+	}
+	newTTY := func(oflag uint32) *Machine {
+		m := New(0x10000, CodeAddr)
+		m.Terminal = true
+		m.tty().oflag = oflag
+		return m
+	}
+
+	// ONOCR: a CR at column 0 is dropped — at the start of the
+	// output, after a CR, and after an ONLCR newline (whose own
+	// inserted CR is dropped at column 0 too). A CR elsewhere
+	// passes and resets the column.
+	m := newTTY(ttyOPOST | ttyONLCR | ttyONOCR)
+	write(t, m, "\r")
+	write(t, m, "a\r\rb\n")
+	write(t, m, "\rc")
+	if got := string(m.Output); got != "a\rb\r\nc" {
+		t.Errorf("ONOCR output = %q, want %q", got, "a\rb\r\nc")
+	}
+
+	// The column carries across writes, and a tab or a
+	// backspace moves it: after "a" a CR passes, after a tab a
+	// CR passes, and a backspace back to column 0 makes the
+	// next CR drop.
+	m2 := newTTY(ttyOPOST | ttyONOCR)
+	write(t, m2, "a")
+	write(t, m2, "\r")
+	write(t, m2, "\t\r")
+	write(t, m2, "x\b\r")
+	write(t, m2, "y")
+	if got := string(m2.Output); got != "a\r\t\rx\by" {
+		t.Errorf("ONOCR column output = %q, want %q", got, "a\r\t\rx\by")
+	}
+
+	// ONLRET: NL resets the column, so a CR right after a bare
+	// NL is at column 0 and ONOCR drops it. Without ONLRET the
+	// same NL leaves the column alone and the CR passes.
+	m3 := newTTY(ttyOPOST | ttyONOCR | ttyONLRET)
+	write(t, m3, "a\n\rb")
+	if got := string(m3.Output); got != "a\nb" {
+		t.Errorf("ONLRET output = %q, want %q", got, "a\nb")
+	}
+	m4 := newTTY(ttyOPOST | ttyONOCR)
+	write(t, m4, "a\n\rb")
+	if got := string(m4.Output); got != "a\n\rb" {
+		t.Errorf("no-ONLRET output = %q, want %q", got, "a\n\rb")
+	}
+
+	// A CR that OCRNL turns into NL follows the NL rule: with
+	// ONLRET it resets the column (the next CR, itself turned
+	// into NL, is unaffected by ONOCR), without ONLRET a
+	// following real CR still sees the old column.
+	m5 := newTTY(ttyOPOST | ttyOCRNL | ttyONOCR | ttyONLRET)
+	write(t, m5, "a\r\rb")
+	if got := string(m5.Output); got != "a\n\nb" {
+		t.Errorf("OCRNL+ONLRET output = %q, want %q", got, "a\n\nb")
+	}
+
+	// Without OPOST none of this applies: CR passes at column 0.
+	m6 := newTTY(ttyONOCR | ttyONLRET)
+	write(t, m6, "\ra")
+	if got := string(m6.Output); got != "\ra" {
+		t.Errorf("no-OPOST output = %q, want %q", got, "\ra")
+	}
+}
+
 func TestTTYFlushClearsCookedLine(t *testing.T) {
 	m := New(0x10000, CodeAddr)
 	m.Terminal = true
