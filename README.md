@@ -13,7 +13,7 @@ Platform front-ends come after the core can run a shell.
 
 ## Status
 
-Day 31. What works:
+Day 32. What works:
 
 - RV64I interpreter: OP / OP-IMM / loads / stores / branches / JAL / JALR /
   LUI / AUIPC / `ecall` / `ebreak`, plus the RV64 W-forms (OP-IMM-32 /
@@ -186,8 +186,14 @@ Day 31. What works:
   with the visual erase for editing keys), and output
   post-processing (`OPOST` with `ONLCR` turning NL into CR NL
   and `OCRNL` turning CR into NL; the guest is still told its
-  own byte count). The end of the stdin buffer ends a canonical
-  line, since the buffer is all the input there will ever be.
+  own byte count), driven by a tracked output column: `ONOCR`
+  drops a CR at column 0 (the CR that `ONLCR` inserts is
+  subject to it too), and `ONLRET` makes NL reset the column
+  as CR does — a bare NL without it leaves the column alone.
+  A tab advances the column to the next multiple of eight and
+  a backspace steps it back one. The end of the stdin buffer
+  ends a canonical line, since the buffer is all the input
+  there will ever be.
   Signal characters (`ISIG`): `VINTR` / `VQUIT` / `VSUSP` raise
   `SIGINT` / `SIGQUIT` / `SIGTSTP` through the ordinary signal
   machinery with `SI_KERNEL`, in canonical and raw mode alike.
@@ -208,9 +214,9 @@ Day 31. What works:
   would block the writer, which a sequential model cannot do
   without deadlocking on the `VSTART` that would never be
   read — and `VSTART` releases the queue in order. What the
-  discipline still does not do: `ONOCR` / `ONLRET` are not
-  applied (they need a column position the captured output
-  does not track), and there is no job control
+  discipline still does not do: there is no job control, and
+  `VREPRINT` is not applied (`VDISCARD` is not supported
+  under Linux at all)
 - Sockets, host-backed: `socket`, `socketpair`, `bind`, `listen`,
   `accept`, `accept4`, `connect`, `getsockname`, `getpeername`,
   `sendto`, `recvfrom`, `sendmsg`, `recvmsg` (no control data),
@@ -667,6 +673,24 @@ start
 [r2 n=4:two
 ]
 end
+```
+
+Column-aware output processing works too — a musl program
+that sets `OPOST | ONOCR` and writes a leading CR, a doubled
+CR and a CR after a bare NL, then adds `ONLRET` and writes a
+CR after another NL. The leading and doubled CRs are dropped
+at column 0, the CR after the first NL survives (the column
+is still 1 without `ONLRET`), and the CR after the second NL
+is dropped once `ONLRET` makes NL reset the column (shown
+here with each CR made visible as `<CR>`):
+
+```console
+$ go run ./cmd/rish --tty ttyonocr-musl
+A<CR>B
+C<CR>D
+E
+F
+done
 ```
 
 Sockets work too — a musl program that runs a TCP loopback
